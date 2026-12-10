@@ -191,8 +191,7 @@ class MultivariateNormal(AbstractDistribution):
     has_icdf: ClassVar[bool] = True
 
     def __check_init__(self):
-        size = self.loc.shape[-1:]
-        if self.loc.ndim < 1 or self.scale_tril.shape[-2:] != size + size:
+        if self.loc.ndim < 1 or self.scale_tril.shape[-2:] != self.loc.shape[-1:] * 2:
             raise ValueError("loc must be (..., d) and scale_tril (..., d, d)")
 
     def _diagonal(self):
@@ -207,10 +206,9 @@ class MultivariateNormal(AbstractDistribution):
         """
         triangular = jnp.all(jnp.triu(self.scale_tril, 1) == 0, (-2, -1))
         valid = triangular & jnp.all(self._diagonal() > 0, -1)
-        shape = jnp.broadcast_shapes(self.loc.shape, self.scale_tril.shape[:-1])
         dtype = jnp.result_type(self.loc, self.scale_tril)
         high = jnp.where(valid[..., None], dtype.type(jnp.inf), dtype.type(jnp.nan))
-        high = jnp.broadcast_to(high, shape)
+        high = jnp.broadcast_to(high, jnp.broadcast_shapes(self.loc.shape, high.shape))
         return -high, high
 
     def _status(self, out, arg):
@@ -226,8 +224,9 @@ class MultivariateNormal(AbstractDistribution):
     def _whiten(self, value):
         return _solve_lower(self.scale_tril, value - self.loc)
 
-    def _color(self, noise):
-        return self.loc + jnp.einsum("...ij,...j->...i", self.scale_tril, noise)
+    def coloured(self, u: Array) -> Array:
+        """Return ``loc + scale_tril @ u`` over the trailing event axis."""
+        return self.loc + jnp.einsum("...ij,...j->...i", self.scale_tril, u)
 
     def log_prob(self, value):
         """Evaluate the Gaussian log density over the event axis.
@@ -245,10 +244,9 @@ class MultivariateNormal(AbstractDistribution):
         return jnp.where(status == 0, out, status)
 
     def sample(self, key, sample_shape=()):
-        sample_shape = tuple(sample_shape) + self.support()[0].shape
-        dtype = jnp.result_type(self.loc, self.scale_tril)
-        noise = jax.random.normal(key, sample_shape, dtype)
-        return self._mask(self._color(noise), noise)
+        low, _ = self.support()
+        noise = jax.random.normal(key, (*sample_shape, *low.shape), low.dtype)
+        return self._mask(self.coloured(noise), noise)
 
     def cdf(self, value):
         return self._mask(ndtr(self._whiten(value)), value)
@@ -260,11 +258,11 @@ class MultivariateNormal(AbstractDistribution):
             q: Points with one unit-cube coordinate per event dimension.
 
         Returns:
-            Colored normal quantiles, with NaN for invalid coordinates.
+            Coloured normal quantiles, with NaN for invalid coordinates.
         """
         q = _inexact_arg(q, self.loc, self.scale_tril)
         inside = _mask_fill((q >= 0) & (q <= 1), q, jnp.nan)
-        return self._mask(self._color(ndtri(inside)), q)
+        return self._mask(self.coloured(ndtri(inside)), q)
 
 
 class Mixture(AbstractDistribution):

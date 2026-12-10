@@ -136,15 +136,19 @@ class Normal(AbstractDistribution):
         out = -0.5 * z**2 - jnp.log(self.scale) - _LOG_SQRT_2PI
         return finish(self, out, value, fill=-jnp.inf)
 
+    def coloured(self, u: Array) -> Array:
+        """Return ``loc + scale * u``, broadcasting over the parameter shapes."""
+        return self.loc + self.scale * u
+
     def sample(self, key, sample_shape=()):
         noise = jax.random.normal(key, *draw_spec(self, sample_shape))
-        return finish(self, self.loc + self.scale * noise)
+        return finish(self, self.coloured(noise))
 
     def cdf(self, value):
         return finish(self, ndtr((value - self.loc) / self.scale), value)
 
     def icdf(self, q):
-        return quantile(self, self.loc + self.scale * ndtri(q), q)
+        return quantile(self, self.coloured(ndtri(q)), q)
 
 
 class LogNormal(AbstractDistribution):
