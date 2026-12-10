@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/CoreySpohn/priorities/compare/v0.2.0...v0.3.0) (2026-12-10)
+
+
+### Features
+
+* **priorities:** optional Gaussian colouring map on the Normal and MultivariateNormal laws ([c4dd012](https://github.com/CoreySpohn/priorities/commit/c4dd012df6615b4802cf3eafa2559b0ee6d3f77a))
+
 ## [0.2.0](https://github.com/CoreySpohn/priorities/compare/v0.1.0...v0.2.0) (2026-11-27)
 
 
