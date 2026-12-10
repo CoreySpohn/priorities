@@ -336,14 +336,16 @@ def test_truncated_refuses_a_base_without_a_scalar_icdf(dists):
             pr.TruncatedDistribution(dists[name], high=1.0)
 
 
-def test_mixture_has_no_quantile(dists):
-    """A mixture declares no inverse CDF and raises from icdf.
+def test_mixture_refuses_optional_maps(dists):
+    """A mixture declares no inverse CDF and refuses Gaussian colouring.
 
     Fails if a consumer could build a unit-cube sampler on a distribution without a
-    quantile and only find out inside the sampler.
+    quantile or treat the mixture as an affine map of a standard normal.
     """
     assert not dists["mixture"].has_icdf
     with pytest.raises(NotImplementedError, match="has_icdf"):
         dists["mixture"].icdf(0.5)
     with pytest.raises(NotImplementedError, match="event axis"):
         dists["event_mixture"].cdf(jnp.zeros(3))
+    with pytest.raises(NotImplementedError, match="Mixture has no colouring"):
+        dists["mixture"].coloured(jnp.zeros(()))

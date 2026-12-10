@@ -85,6 +85,23 @@ class AbstractDistribution(eqx.Module):
             outside their domain.
         """
 
+    def coloured(self, u: Array) -> Array:
+        """Return Gaussian coordinates ``loc + L @ u`` for white coordinates ``u``.
+
+        ``L`` is a factor of the law's covariance ``L @ L.T``. The Jacobian
+        with respect to ``u`` is the same linear map at every point.
+
+        Args:
+            u: Standard normal coordinates of shape ``sample + batch + event``.
+
+        Returns:
+            Coordinates with the same shape in the distribution's domain.
+
+        Raises:
+            NotImplementedError: The distribution has no Gaussian colouring map.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no colouring map")
+
     @abstractmethod
     def cdf(self, value: Array) -> Array:
         """Map a value to the unit cube of the event shape.

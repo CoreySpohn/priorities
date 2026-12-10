@@ -8,7 +8,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.leaves import canonical
-from hwoutils.testing import assert_precision_closed
+from hwoutils.numerics import eps
+from hwoutils.testing import assert_precision_closed, precision_pair
 
 import priorities as pr
 from priorities.testing import icdf_round_trip
@@ -73,6 +74,72 @@ def test_batched_parameters_equal_a_map_over_dists():
     batched = pr.Rayleigh(scales).log_prob(0.7)
     mapped = jax.vmap(lambda scale: pr.Rayleigh(scale).log_prob(0.7))(scales)
     np.testing.assert_array_max_ulp(batched, mapped, maxulp=4)
+
+
+@pytest.mark.parametrize("name", ["normal", "multivariate_normal"])
+def test_gaussian_colouring(name, precision):
+    """Fails if colouring drops the mean, squares scales or transposes the factor.
+
+    Covariance is checked within five Gaussian sampling standard errors at
+    1024 draws with key 0. The whitening solve and curvature use lane roundoff.
+    """
+    if name == "normal":
+        loc = np.array([[1.0], [-1.0]], dtype=precision)
+        scale = np.array([0.5, 2.0], dtype=precision)
+        point = jnp.array([[0.5, -1.5], [1.5, 0.5]], dtype=precision)
+        dist = pr.Normal(loc, scale)
+        factor = np.diag(np.broadcast_to(scale, point.shape).ravel())
+        expected = loc + scale * np.asarray(point)
+    else:
+        loc = np.array([1.0, -2.0], dtype=precision)
+        # The Cholesky factor of [[4, 2], [2, 1.25]].
+        factor = np.array([[2.0, 0.0], [1.0, 0.5]], dtype=precision)
+        point = jnp.array([0.5, -1.5], dtype=precision)
+        dist = pr.MultivariateNormal(loc, factor)
+        expected = np.array([2.0, -2.25], dtype=precision)
+
+    count = 1024
+    white = jax.random.normal(jax.random.key(0), (count, *point.shape), precision)
+    coloured = np.asarray(dist.coloured(white)).reshape(count, point.size)
+    mean = np.broadcast_to(loc, point.shape).ravel()
+    recovered = np.linalg.solve(factor, (coloured - mean).T).T
+    identity = np.eye(point.size, dtype=precision)
+    for draws, covariance in ((coloured, factor @ factor.T), (recovered, identity)):
+        # Var(sample_cov[i, j]) = (cov[i, i] * cov[j, j] + cov[i, j]**2) / (N - 1).
+        variances = covariance.diagonal()
+        band = 5 * np.sqrt(
+            (np.outer(variances, variances) + covariance**2) / (count - 1)
+        )
+        np.testing.assert_array_less(
+            np.abs(np.cov(draws, rowvar=False) - covariance), band
+        )
+
+    reference = np.asarray(white).reshape(count, point.size)
+    cond = np.linalg.cond(factor)
+    # Allow eight rounding steps at draw scale, amplified by the solve condition number.
+    bound = 8 * eps(precision) * max(1, np.abs(reference).max()) * cond
+    np.testing.assert_allclose(recovered, reference, rtol=0, atol=bound)
+
+    # These dyadic inputs, products and sums are exactly representable in both lanes.
+    np.testing.assert_array_equal(dist.coloured(point), expected, strict=True)
+
+    def log_prob_in_white(u):
+        return jnp.sum(dist.log_prob(dist.coloured(u)))
+
+    curvature = eqx.filter_jit(jax.hessian(log_prob_in_white))(point)
+    # The Hessian carries a triangular solve in each direction.
+    bound = 8 * eps(precision) * cond**2
+    np.testing.assert_allclose(
+        np.asarray(curvature).reshape(identity.shape), -identity, rtol=0, atol=bound
+    )
+    if precision == np.dtype("float64"):
+
+        def coloured_at(law, u):
+            return law.coloured(u)
+
+        args = (dist, point)
+        assert_precision_closed(coloured_at, *canonical(args, precision="float32"))
+        precision_pair(coloured_at, args, bound=0)
 
 
 @pytest.mark.parametrize("compiled", [False, True])
