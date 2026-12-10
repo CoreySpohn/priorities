@@ -1,0 +1,20 @@
+{
+ "exec_s": 31.8,
+ "files": {
+  "tests/test_contract.py": 1511,
+  "tests/test_forward_precision.py": 902,
+  "tests/test_gradients.py": 845,
+  "tests/test_mechanics.py": 1422,
+  "tests/test_reference.py": 322
+ },
+ "lane": "float64",
+ "lowered_kb": {
+  "tests/test_contract.py": 4499,
+  "tests/test_forward_precision.py": 2581,
+  "tests/test_gradients.py": 2361,
+  "tests/test_mechanics.py": 4309,
+  "tests/test_reference.py": 846
+ },
+ "programs_total": 5002,
+ "unique_programs": 2912
+}
