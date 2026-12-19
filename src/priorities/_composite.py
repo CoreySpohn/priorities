@@ -225,7 +225,14 @@ class MultivariateNormal(AbstractDistribution):
         return _solve_lower(self.scale_tril, value - self.loc)
 
     def coloured(self, u: Array) -> Array:
-        """Return ``loc + scale_tril @ u`` over the trailing event axis."""
+        """Return ``loc + scale_tril @ u`` over the trailing event axis.
+
+        Args:
+            u: Standard-normal draws with one coordinate per event dimension.
+
+        Returns:
+            The draws mapped onto this distribution.
+        """
         return self.loc + jnp.einsum("...ij,...j->...i", self.scale_tril, u)
 
     def log_prob(self, value):

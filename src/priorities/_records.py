@@ -137,7 +137,14 @@ class Normal(AbstractDistribution):
         return finish(self, out, value, fill=-jnp.inf)
 
     def coloured(self, u: Array) -> Array:
-        """Return ``loc + scale * u``, broadcasting over the parameter shapes."""
+        """Return ``loc + scale * u``, broadcasting over the parameter shapes.
+
+        Args:
+            u: Standard-normal draws.
+
+        Returns:
+            The draws mapped onto this distribution.
+        """
         return self.loc + self.scale * u
 
     def sample(self, key, sample_shape=()):
