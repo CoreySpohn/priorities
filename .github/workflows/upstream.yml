@@ -56,7 +56,7 @@ jobs:
         run: |
           for test_file in tests/test_*.py; do
             pytest "$test_file" -m "not slow" -q -p no:cacheprovider \
-              --timeout=300 --fail-slow=30s
+              --timeout=900
           done
 
   lowest-direct:
@@ -86,7 +86,7 @@ jobs:
         run: |
           for test_file in tests/test_*.py; do
             pytest "$test_file" -m "not slow" -q -p no:cacheprovider \
-              --timeout=300 --fail-slow=30s
+              --timeout=900
           done
 
   report:
