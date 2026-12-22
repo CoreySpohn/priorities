@@ -10,6 +10,7 @@ derivatives of its log density: averaged over what the law draws, the scores are
 and their covariance is the information.
 """
 
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -18,7 +19,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.flatten_util import ravel_pytree
-from jax.scipy.special import ndtri
+from jax.scipy.special import betainc, ndtri
 
 from priorities._distribution import AbstractDistribution
 from priorities._law import AbstractLaw
@@ -183,15 +184,18 @@ def check_law(
         where: Function from the law to the arrays to vary, as for
             ``equinox.tree_at``. By default every floating array is varied. Leave
             out a parameter that moves the support, such as the end of an interval:
-            its score does not average to zero for a correct law.
+            its score does not average to zero for a correct law. Leave out too a
+            parameter that changes the density only by rounding.
         information: Information matrix in the varied parameters, flattened in
-            tree order. See ``check_scores`` for the default.
+            tree order. See ``check_scores`` for the default, and for when it must
+            be given.
         outcomes: For a discrete law, every value it can return.
         n_draws: Number of draws.
-        false_alarm: Chance that a correct law fails.
+        false_alarm: Chance that a correct law fails. See ``check_scores``.
 
     Raises:
         AssertionError: If a check fails.
+        ValueError: The law stores no parameters, so it has no scores.
     """
     if where is None:
         varied, fixed = eqx.partition(law, eqx.is_inexact_array)
@@ -219,6 +223,38 @@ def check_law(
     )
 
 
+def check_shifts(
+    law: AbstractLaw, key: Array, *, n_draws: int = 10_000, false_alarm: float = 1e-6
+) -> None:
+    """Assert that a law of an array draws the coupling that it scores.
+
+    Every element of the value is shifted on its own, so a coupling between any two
+    is seen, which a parameter that moves them all may hide. The law needs no
+    parameters. Its density must be smooth and fall to zero at the ends, as a Gaussian
+    does: not that of counts, nor one on an interval.
+
+    Each draw takes a matrix of the number of elements squared. Use a small detector.
+
+    Args:
+        law: The law to test. Its values are single arrays.
+        key: PRNG key for the draws.
+        n_draws: Number of draws.
+        false_alarm: Chance that a correct law fails. See ``check_scores``.
+
+    Raises:
+        AssertionError: If a check fails.
+    """
+    shape = eqx.filter_eval_shape(law.sample, key).shape
+    check_scores(
+        law.sample,
+        lambda shift, value: law.log_prob(value - shift.reshape(shape)),
+        jnp.zeros(math.prod(shape)),
+        key=key,
+        n_draws=n_draws,
+        false_alarm=false_alarm,
+    )
+
+
 def check_scores(
     draw: Callable[[Array], Any],
     log_prob: Callable[[Array, Any], Array],
@@ -241,35 +277,57 @@ def check_scores(
     - each mean score, against zero;
     - each entry of the covariance of the scores, against the information.
 
-    Each average may differ by a number of standard errors, taken from the scatter of
-    the draws. The number is set by ``false_alarm``, shared equally among all the
-    averages in the normal approximation. For one parameter and the defaults it is
-    5.0, which for normal scores rejects an information wrong by about 7 percent.
+    For a discrete law with its outcomes given, both are sums over the outcomes, with
+    no Monte Carlo error. The draws are then tested apart: the count of each outcome
+    against its probability, by exact binomial tails. ``false_alarm`` bounds the chance
+    that a correct law fails, however rare an outcome is.
 
-    The test sees a disagreement between draws and density only through these two
-    moments. It does not test that a continuous density is normalized over the value,
-    apart from the part that changes with ``theta``.
+    Otherwise both are averages over draws. Each may differ by a number of standard
+    errors, taken from the scatter of the draws. The number is set by ``false_alarm``,
+    shared equally among all the averages. For one parameter and the defaults it is
+    5.0, which for normal scores rejects an information wrong by about 7 percent. This
+    limit is approximate: it takes the averages to be normal. A correct law whose
+    scores come mostly from rare draws, such as a count that is nearly always zero,
+    fails far more often. Give its outcomes, or test it where counts are common.
+
+    What the test cannot see:
+
+    - A constant added to the log density of a continuous law. Compare one value with
+      an independent reference.
+    - A fault in what ``theta`` does not change, such as the mean when only a width is
+      varied, or a parameter that ``where`` left out of ``check_law``.
+    - A coupling between elements that the varied parameters move together. One flux
+      that lights every pixel can have the right score for the wrong coupling. Vary
+      each pixel, as ``check_shifts`` does.
 
     Args:
         draw: Function from a key to one value, drawn at ``theta``.
         log_prob: Log density as a function of the parameters and a value.
         theta: Parameters of the draws, shape ``(p,)``.
         information: Information matrix at ``theta``, shape ``(p, p)``. By default it
-            is the average of the negative second derivative of ``log_prob``, over
-            the outcomes if they are given and over the draws otherwise.
+            is the average of the negative second derivative of ``log_prob``. Give it
+            when that derivative is not exact, as for a density computed through
+            ``Gaussian.select``, ``Gaussian.log_prob`` or ``Factor.marginalize`` with
+            known, tied or open coordinates. It is then never differentiated twice.
         key: PRNG key for the draws.
         outcomes: For a discrete law, every value it can return, stacked on a leading
-            axis. The probabilities must then sum to one, and the two moments are
-            also checked by summing over the outcomes, with no Monte Carlo error.
+            axis.
         n_draws: Number of draws.
-        false_alarm: Chance that a correct law fails.
+        false_alarm: Chance that a correct law fails, per call.
         rtol: Tolerance of the sums over outcomes. It must cover the probability of
             the outcomes left out of an infinite set.
 
     Raises:
         AssertionError: If a check fails.
+        ValueError: There are no parameters, so there are no scores.
     """
     theta = jnp.asarray(theta)
+    size = theta.size
+    if size == 0:
+        raise ValueError(
+            "a law without parameters has no scores: use check_distribution or "
+            "check_shifts, or give check_scores a parameter of the density"
+        )
     if information is not None:
         information = jnp.asarray(information)
 
@@ -279,27 +337,30 @@ def check_scores(
             return score, information
         return score, -jax.hessian(log_prob)(theta, value)
 
+    keys = jax.random.split(key, n_draws)
     if outcomes is not None:
         chance = jnp.exp(jax.vmap(lambda value: log_prob(theta, value))(outcomes))
         total = float(jnp.sum(chance))
         assert abs(total - 1.0) <= rtol, f"probabilities sum to {total}"
         scores, curvature = jax.vmap(moments)(outcomes)
-        # The exact information also serves the draws below.
-        information = jnp.einsum("k,kij->ij", chance, curvature)
-        basis = _unit_information(information)
+        exact = jnp.einsum("k,kij->ij", chance, curvature)
+        basis = _unit_information(exact)
         white = scores @ basis
         mean = chance @ white
         assert bool(jnp.all(jnp.abs(mean) <= rtol)), f"mean score {mean}"
-        scatter = jnp.einsum("k,ki,kj->ij", chance, white, white)
-        excess = scatter - basis.T @ information @ basis
+        excess = jnp.einsum("k,ki,kj->ij", chance, white, white) - (
+            basis.T @ exact @ basis
+        )
         assert bool(jnp.all(jnp.abs(excess) <= rtol)), (
             f"covariance of the scores minus the information: {excess}"
         )
+        _check_counts(draw, keys, outcomes, chance, false_alarm)
+        return
 
     sample = eqx.filter_jit(
         lambda keys: jax.lax.map(lambda k: moments(draw(k)), keys, batch_size=100)
     )
-    scores, curvature = sample(jax.random.split(key, n_draws))
+    scores, curvature = sample(keys)
     if information is None:
         # An average curvature may be indefinite by chance. This one cannot.
         basis = _unit_information(scores.T @ scores / n_draws)
@@ -308,7 +369,6 @@ def check_scores(
     white = scores @ basis
     excess = white[:, :, None] * white[:, None, :] - basis.T @ curvature @ basis
 
-    size = theta.size
     count = size + size * (size + 1) // 2
     errors = -ndtri(false_alarm / (2 * count))
     for what, values in (
@@ -322,6 +382,47 @@ def check_scores(
             f"{what}, in combinations with unit information: {mean}, "
             f"standard error {error}, allowed {float(errors):.2f} of them"
         )
+
+
+def _check_counts(draw, keys, outcomes, chance, false_alarm):
+    """Compare how often each outcome is drawn with its probability.
+
+    The limit on each binomial tail shares ``false_alarm`` among all of them, so the
+    total chance of a false failure is at most that. A draw that is none of the
+    outcomes counts for the probability that they leave over.
+    """
+
+    def matches(key):
+        value = draw(key)
+        same = jax.tree.map(
+            lambda known, new: jnp.all((known == new).reshape(len(chance), -1), axis=1),
+            outcomes,
+            value,
+        )
+        found = jnp.stack(jax.tree.leaves(same)).all(axis=0)
+        return jnp.append(found, ~found.any())
+
+    found = eqx.filter_jit(
+        lambda keys: jax.lax.map(matches, keys, batch_size=100).sum(axis=0)
+    )(keys)
+    left_over = jnp.maximum(1.0 - jnp.sum(chance), jnp.finfo(chance.dtype).tiny)
+    chance = jnp.clip(jnp.append(chance, left_over), 0.0, 1.0)
+
+    n = len(keys)
+    # The chance of at least, and of at most, the number found.
+    above = jnp.where(
+        found > 0, betainc(jnp.maximum(found, 1.0), n - found + 1.0, chance), 1.0
+    )
+    below = jnp.where(
+        found < n, betainc(jnp.maximum(n - found, 1.0), found + 1.0, 1 - chance), 1.0
+    )
+    tail = jnp.minimum(above, below)
+    worst = int(jnp.argmin(tail))
+    name = f"outcome {worst}" if worst < len(chance) - 1 else "a value not listed"
+    assert bool(jnp.all(tail >= false_alarm / (2 * len(chance)))), (
+        f"draws: {name} came {int(found[worst])} times in {n}, "
+        f"expected {n * float(chance[worst])}, a chance of {float(tail[worst])}"
+    )
 
 
 def _unit_information(information):
