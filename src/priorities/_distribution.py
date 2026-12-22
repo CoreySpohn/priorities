@@ -8,12 +8,14 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from priorities._law import AbstractLaw
+
 # Read once at import. When on, a distribution evaluated with parameters outside their
 # domain raises through eqx.error_if instead of returning -inf or NaN.
 DEBUG_CHECKS = os.environ.get("PRIORITIES_DEBUG_CHECKS", "0") == "1"
 
 
-class AbstractDistribution(eqx.Module):
+class AbstractDistribution(AbstractLaw):
     """A probability distribution: a density against ``d(value)`` with its draws.
 
     A distribution is a record of array parameters. It is elementwise (``event_dim``

@@ -17,6 +17,8 @@ except ImportError:  # pragma: no cover - source tree without a generated versio
 
 from priorities._composite import Mixture, MultivariateNormal, TruncatedDistribution
 from priorities._distribution import AbstractDistribution
+from priorities._gaussian import Factor, Gaussian
+from priorities._law import AbstractLaw
 from priorities._records import (
     Beta,
     HalfNormal,
@@ -30,7 +32,10 @@ from priorities._transform import from_real, real_log_prob, to_real
 
 __all__ = [
     "AbstractDistribution",
+    "AbstractLaw",
     "Beta",
+    "Factor",
+    "Gaussian",
     "HalfNormal",
     "LogNormal",
     "LogUniform",
