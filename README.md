@@ -195,6 +195,10 @@ weighted = scored.solve(spot[..., None])
 assert weighted.shape == (2, 8, 8, 1) and weighted[0, 2, 2, 0] == 0
 ```
 
+A model that does not predict a recorded pixel is refused: the log density is negative
+infinity, and `scored.status` keeps the reason. To score fewer pixels, mark them unknown
+in the status of the data, once and for every trial. The noise variance must be positive.
+
 Start the next law from `scored.belief` to add more exposures: two calls equal one. The
 unknown of each pixel ends with the call, so exposures that share an `image` go in one
 law.

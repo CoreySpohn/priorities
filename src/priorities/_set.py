@@ -6,10 +6,13 @@ The unknowns that many pixels share are a likelihood ``Factor`` in whitened pixe
 ``Gaussian.given`` integrates them out. No matrix over pixels is ever formed.
 """
 
+from operator import index
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from hwoutils.status import is_unknown
+from hwoutils.leaves import is_concrete
+from hwoutils.status import NONFINITE, is_unknown
 from jax import Array
 
 from priorities._distribution import as_float
@@ -17,17 +20,27 @@ from priorities._gaussian import Factor, Gaussian
 from priorities._law import AbstractLaw
 from priorities._records import _LOG_SQRT_2PI
 
+INVALID_VARIANCE = 1 << 10
+"""The noise of a pixel has a negative variance, or none at all. A kind of unknown."""
+
 
 def _as_words(status):
     """Store status words, and refuse a mask, which does not say what is good."""
     words = jnp.asarray(status)
     if not jnp.issubdtype(words.dtype, jnp.integer):
         raise TypeError("status must hold integer words, with 0 for known")
+    if is_concrete(words) and words.dtype.itemsize > 4:
+        with jax.ensure_compile_time_eval():
+            if jnp.any((words < -(1 << 31)) | (words >= 1 << 32)):
+                raise ValueError("a status word must fit in 32 bits")
     return words.astype(jnp.int32)
 
 
 class GridNoise(eqx.Module):
     """Variances of the noise in every pixel of every exposure, in squared data units.
+
+    Neither part may be negative, and their sum must be positive wherever a pixel is
+    data. A law refuses the score otherwise.
 
     Attributes:
         before: Variance of what enters before neighboring pixels couple, such as
@@ -42,6 +55,11 @@ class GridNoise(eqx.Module):
     def variance(self) -> Array:
         """Variance of the noise of each pixel."""
         return self.before + self.after
+
+    def _is_invalid(self):
+        """Say where the variances are finite and impossible, or leave no noise."""
+        impossible = (self.before < 0) | (self.after < 0) | (self.variance <= 0)
+        return impossible & jnp.isfinite(self.variance)
 
 
 class SetLaw(AbstractLaw):
@@ -58,10 +76,11 @@ class SetLaw(AbstractLaw):
 
     The unknowns are departures from the values at which the model was evaluated, so
     ``mean`` is the model at ``u = 0``. That point must not depend on the data.
-    The variances are used as they are given.
 
     A pixel that ``status`` calls unknown is not predicted. Its other entries may hold
-    anything, NaN included.
+    anything, NaN included, and so do its draws. Data recorded there refuse the
+    score. To score fewer pixels, the owner of the data marks them unknown in
+    the record, once and before any trial. That choice must not depend on the trial.
 
     To draw several sets from one truth, or to know the truth of a draw, draw the
     unknowns first and replace ``belief`` by a known value, a root of zeros.
@@ -69,7 +88,10 @@ class SetLaw(AbstractLaw):
     Attributes:
         mean: Expected data where all unknowns are zero, shape ``(E, ny, nx)``.
         status: Status words of the prediction, same shape. See ``hwoutils.status``.
-        noise: Independent noise of the pixels.
+        noise: Independent noise of the pixels, used as given. If the variances depend
+            on the parameters of a fit, the density and its derivatives follow them.
+            Usual are the variances of the model tried, which do, and the values of
+            the last fit, held fixed, which do not.
         image: Response to the unknown of each pixel, in its prior widths, same shape
             as ``mean``, or None. The unknown is not part of ``belief``, so exposures
             that share one must be in one law.
@@ -77,7 +99,7 @@ class SetLaw(AbstractLaw):
         belief: What is believed about the unknowns. It may name more than are read.
         reads: For each exposure, the ``K`` positions in ``belief.names`` that the
             columns of its response refer to. Repeated positions add up. An
-            exposure that reads fewer unknowns has columns of zeros. Static.
+            exposure that reads fewer unknowns has columns of zeros. Integers, static.
     """
 
     mean: Array = eqx.field(converter=as_float)
@@ -89,7 +111,8 @@ class SetLaw(AbstractLaw):
     response: Array = eqx.field(converter=as_float)
     belief: Gaussian
     reads: tuple[tuple[int, ...], ...] = eqx.field(
-        static=True, converter=lambda reads: tuple(tuple(map(int, at)) for at in reads)
+        static=True,
+        converter=lambda reads: tuple(tuple(map(index, at)) for at in reads),
     )
 
     def __check_init__(self):
@@ -116,8 +139,14 @@ class SetLaw(AbstractLaw):
 
     def _respond(self, unknowns):
         """Return the change of the mean, (E, ny, nx, m), for unknowns (n, m)."""
+        # Masked before the product: zero times NaN would spoil a reverse derivative.
+        response = jnp.where(self._predicted[..., None], self.response, 0.0)
         at = jnp.array(self.reads, dtype=jnp.int32)
-        return jnp.einsum("eyxk,ekm->eyxm", self.response, unknowns[at])
+        return jnp.einsum("eyxk,ekm->eyxm", response, unknowns[at])
+
+    @property
+    def _predicted(self):
+        return ~is_unknown(self.status)
 
     @property
     def center(self) -> Array:
@@ -128,8 +157,10 @@ class SetLaw(AbstractLaw):
     def variance(self) -> Array:
         """Variance of each pixel, unknowns included, shape ``(E, ny, nx)``."""
         shared = jnp.sum(self._respond(self.belief.root) ** 2, axis=-1)
-        single = 0.0 if self.image is None else self.image**2
-        return self.noise.variance + shared + single
+        total = self.noise.variance + shared
+        if self.image is None:
+            return total
+        return total + jnp.where(self._predicted, self.image, 0.0) ** 2
 
     def sample(self, key: Array) -> Array:
         """Draw the data of all exposures, with the unknowns drawn once.
@@ -146,7 +177,7 @@ class SetLaw(AbstractLaw):
         if self.image is not None:
             shape = self.image.shape[1:]
             data = data + self.image * jax.random.normal(single, shape, data.dtype)
-        width = jnp.sqrt(self.noise.variance)
+        width = jnp.sqrt(jnp.where(self._predicted, self.noise.variance, 1.0))
         return data + width * jax.random.normal(noise, data.shape, data.dtype)
 
     def log_prob(self, value: Array) -> Array:
@@ -156,15 +187,20 @@ class SetLaw(AbstractLaw):
             value: Data of shape ``(E, ny, nx)``.
 
         Returns:
-            The log density of the pixels that the model predicts.
+            The log density, refused as in ``given``. Only ``given`` says why.
         """
         return self.given(value, 0).log_prob
 
     def given(self, data: Array, status: Array) -> "Scored":
         """Score recorded data, and learn about the unknowns from them.
 
-        A pixel is data when neither the model nor the record calls it unknown. The
-        others are left out of the density, whatever they hold.
+        A pixel is recorded when ``status`` does not call it unknown. The others are
+        left out of the density, whatever they hold.
+
+        The score is refused, with negative infinity, when the model does not predict
+        a recorded pixel or gives it an invalid variance. A model could otherwise win by
+        predicting less. A value that is not finite is not hidden: it makes the score
+        NaN. ``Scored.status`` holds the reason in each case.
 
         Args:
             data: Recorded data, shape ``(E, ny, nx)``.
@@ -179,8 +215,9 @@ class SetLaw(AbstractLaw):
             raise ValueError(f"data have shape {jnp.shape(data)}, and the law {shape}")
         words = jnp.broadcast_to(_as_words(status), shape)
         recorded = ~is_unknown(words)
-        good = recorded & ~is_unknown(self.status)
-        pixels = _PixelRoot(self.noise, self.image, good)
+        good = recorded & self._predicted
+        invalid = good & self.noise._is_invalid()
+        pixels = _PixelRoot(self.noise, self.image, good & ~invalid)
 
         count = len(self.belief.names)
         rows = pixels.whiten(self._respond(jnp.eye(count, dtype=self.mean.dtype)))
@@ -191,14 +228,20 @@ class SetLaw(AbstractLaw):
             pixels.whiten((data - self.mean)[..., None]).ravel(),
             pixels.constant,
         )
-        belief, log_prob = self.belief.given(factor)
+        belief, log_prob, learned = self.belief._condition(factor)
+
         reasons = jnp.where(recorded, words | self.status, 0)
+        reasons = reasons | jnp.where(invalid, INVALID_VARIANCE, 0)
+        reason = jnp.bitwise_or.reduce(reasons, axis=None)
+        broken = jnp.any(recorded & ~jnp.isfinite(data)) | ~jnp.isfinite(log_prob)
+        log_prob = jnp.where(is_unknown(reason), -jnp.inf, log_prob)
         return Scored(
-            log_prob,
-            jnp.bitwise_or.reduce(reasons, axis=None),
+            jnp.where(broken, jnp.nan, log_prob),
+            reason | jnp.where(broken, NONFINITE, 0),
             belief,
             pixels,
-            pixels.whiten(self._respond(belief.root)),
+            learned[: self.mean.size].reshape(*shape, -1),
+            learned[self.mean.size :],
         )
 
 
@@ -206,25 +249,31 @@ class Scored(eqx.Module):
     """A set of exposures scored by a ``SetLaw``.
 
     Attributes:
-        log_prob: Log density of the pixels that are data, a scalar.
+        log_prob: Log density of the recorded pixels, a scalar. Negative infinity when
+            the score is refused, and NaN when something is not finite.
         status: Status words of the model and the data combined over the recorded
             pixels. A pixel that the record itself calls unknown does not count.
-            When ``hwoutils.status.is_unknown`` holds, the model could not predict
-            some recorded pixels. The density then covers fewer pixels than were
-            recorded, and must not be compared with one that covers others.
+            ``hwoutils.status.is_unknown`` holds when the score is refused or NaN, and
+            the bits say why: those of the model, ``INVALID_VARIANCE`` or
+            ``hwoutils.status.NONFINITE``.
         belief: The unknowns after the data, relative to the same point as before.
+            After a refused score it and ``solve`` cover the usable pixels only. They
+            are then for diagnosis, not a start for the next law.
     """
 
     log_prob: Array
     status: Array
     belief: Gaussian
     _pixels: "_PixelRoot"
-    _learned: Array  # (E, ny, nx, r), whitened response to the root of the belief
+    # Orthonormal columns: the whitened response to the root of the belief, an image per
+    # column, and below it the matrix (r, r) that turns the prior root into that root.
+    _learned: Array
+    _turn: Array
 
     def solve(self, x: Array) -> Array:
         """Apply the inverse covariance of the data, unknowns integrated out.
 
-        The factorization is already done. Each image costs a few passes over the
+        The factorization is already done. Each image costs four passes over the
         pixels for every column of the root of the belief.
 
         Args:
@@ -237,9 +286,15 @@ class Scored(eqx.Module):
         shape = self._learned.shape[:3]
         if x.ndim != 4 or x.shape[:3] != shape:
             raise ValueError(f"expected images of shape {shape} + (n,), got {x.shape}")
+        # What the columns span is taken out of the images, with zeros below them. Once
+        # is enough in exact numbers. An image close to a well measured response leaves
+        # mostly rounding, and the second time removes the part of it that matters.
         white = self._pixels.whiten(x)
-        learned = jnp.einsum("eyxr,eyxn->rn", self._learned, white)
-        white = white - jnp.einsum("eyxr,rn->eyxn", self._learned, learned)
+        along = jnp.einsum("eyxr,eyxn->rn", self._learned, white)
+        white = white - jnp.einsum("eyxr,rn->eyxn", self._learned, along)
+        below = -self._turn @ along
+        along = jnp.einsum("eyxr,eyxn->rn", self._learned, white) + self._turn.T @ below
+        white = white - jnp.einsum("eyxr,rn->eyxn", self._learned, along)
         return self._pixels.whiten_transposed(white)
 
 

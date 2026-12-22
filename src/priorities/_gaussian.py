@@ -236,6 +236,16 @@ class Gaussian(AbstractLaw):
             The belief after the data, and the log evidence: the log of the
             factor averaged over this belief.
         """
+        belief, evidence, _ = self._condition(factor)
+        return belief, evidence
+
+    def _condition(self, factor):
+        """Do the work of ``given``, and return the factorization behind it too.
+
+        The last result has orthonormal columns. Its first rows, one per row of the
+        factor, are the whitened design times ``t``, and the rows below them are ``t``,
+        the matrix that turns the root of this belief into the root of the new one.
+        """
         at = _positions(self.names, factor.names)
         design = factor.rows @ self.root[at]
         miss = factor.rhs - factor.rows @ (self.mean[at] - factor.point)
@@ -244,7 +254,7 @@ class Gaussian(AbstractLaw):
         left = miss - design @ z
         evidence = factor.constant - 0.5 * (left @ left + z @ z) - _log_volume(r)
         root = solve_triangular(r, self.root.T, trans=1).T
-        return Gaussian(self.names, self.mean + self.root @ z, root), evidence
+        return Gaussian(self.names, self.mean + self.root @ z, root), evidence, q
 
 
 class Factor(eqx.Module):

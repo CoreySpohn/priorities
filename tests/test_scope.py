@@ -104,7 +104,9 @@ def test_public_surface_is_laws_records_and_three_functions():
     Fails if a record, a transform object or a function over per-distribution
     mathematics is added without a decision.
     """
-    assert set(pr.__all__) == LAWS | PARTS | RECORDS | FUNCTIONS | {"__version__"}
+    assert set(pr.__all__) == (
+        LAWS | PARTS | RECORDS | FUNCTIONS | {"INVALID_VARIANCE", "__version__"}
+    )
     for name in PARTS:
         assert not issubclass(getattr(pr, name), pr.AbstractLaw)
     for name in LAWS:

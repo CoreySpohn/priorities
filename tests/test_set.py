@@ -10,10 +10,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.status import is_left_out, is_unknown
+from hwoutils.status import NONFINITE, is_left_out, is_unknown
 from test_gaussian import exact, solve
 
-from priorities import Gaussian, GridNoise, SetLaw
+from priorities import INVALID_VARIANCE, Gaussian, GridNoise, SetLaw
 from priorities.testing import check_law, check_shifts
 
 pytestmark = pytest.mark.float64_only(reason="set laws are 64-bit by contract")
@@ -56,8 +56,9 @@ def _cases():
     bad["status"][0, 0, 0] = BAD
     bad["status"][:2, 0, 1] = BAD | LEFT_OUT
     bad["status"][:, 1, 1] = BAD
-    # The model fails at one more. What is left out stops nothing.
-    bad["model_status"][2, 1, 2] = BAD
+    # The model fails at one more, which the record leaves out. What is left out of a
+    # prediction stops nothing.
+    bad["model_status"][2, 1, 2] = bad["status"][2, 1, 2] = BAD
     bad["model_status"][1, 1, 0] = bad["status"][2, 1, 0] = LEFT_OUT
     lost_data = is_unknown(bad["status"])
     lost_model = is_unknown(bad["model_status"])
@@ -195,26 +196,152 @@ def test_scoring_equals_the_dense_covariance(form):
             assert status == reason, label
 
 
-def test_the_status_tells_a_lost_prediction_from_a_bad_pixel():
-    """Only what the model fails to predict among the recorded pixels is reported.
+def test_a_lost_prediction_refuses_the_score():
+    """A model that fails at a recorded pixel scores minus infinity and says why.
 
-    Fails if a bad pixel of the record is blamed on the model, if a prediction that is
-    missing passes in silence, or if a mask is taken for status words.
+    Two trials are compared across the edge of what the model predicts. The second one
+    would win by losing the worst pixel.
+
+    Fails if either path scores the pixels that are left, if a refused score has a
+    derivative that is not finite, if a bad pixel of the record is blamed on the
+    model, or if a mask or a word that does not fit is taken for a status.
     """
-    law = build(CASES["plain"])
-    data = CASES["plain"]["data"]
+    case = CASES["plain"]
+    data = jnp.asarray(case["data"]).at[1, 0, 2].set(50.0)
     one = np.zeros(SHAPE, np.int32)
     one[1, 0, 2] = BAD
-    failed = eqx.tree_at(lambda law: law.status, law, jnp.asarray(one))
 
-    assert law.given(data, one).status == 0
-    assert is_unknown(failed.given(data, 0).status)
-    assert failed.given(data, one).status == 0
-    reported = law.given(data, LEFT_OUT).status
-    assert is_left_out(reported) and not is_unknown(reported)
-    assert law.log_prob(data) == law.given(data, 0).log_prob
+    def trial(shift, status):
+        lost = jnp.where(shift > 0, one, 0)
+        law = build(case | {"mean": case["mean"] + shift, "model_status": lost})
+        scored = law.given(data, status)
+        return scored.log_prob, (scored.status, law.log_prob(data))
+
+    for way in (trial, eqx.filter_jit(trial)):
+        predicted, (status, bare) = way(0.0, 0)
+        assert jnp.isfinite(predicted) and bare == predicted and status == 0
+        refused, (status, bare) = way(0.1, 0)
+        assert refused == bare == -jnp.inf and status == BAD
+        # The owner of the data leaves the pixel out for every trial.
+        for shift in (0.0, 0.1):
+            left, (status, _) = way(shift, one)
+            assert jnp.isfinite(left) and status == 0
+    assert jnp.isfinite(jax.grad(trial, has_aux=True)(0.1, 0)[0])
+
+    law = build(case)
+    reported = law.given(data, LEFT_OUT)
+    assert is_left_out(reported.status) and not is_unknown(reported.status)
+    assert reported.log_prob == law.log_prob(data)
     with pytest.raises(TypeError, match="integer words"):
         law.given(data, one == 0)
+    with pytest.raises(ValueError, match="32 bits"):
+        law.given(data, np.int64(1) << 32)
+
+
+FAULTS = {
+    "data": ({"data": np.nan}, np.nan, NONFINITE),
+    "mean": ({"mean": np.inf}, np.nan, NONFINITE),
+    "response": ({"response": np.nan}, np.nan, NONFINITE),
+    "variance": ({"after": np.nan}, np.nan, NONFINITE),
+    "negative part": ({"before": -0.05, "after": 1.0}, -np.inf, INVALID_VARIANCE),
+    "no noise": ({"before": 0.0, "after": 0.0}, -np.inf, INVALID_VARIANCE),
+}
+
+
+@pytest.mark.parametrize("fault, score, word", FAULTS.values(), ids=FAULTS)
+def test_invalid_input_has_a_status(fault, score, word):
+    """One bad entry in a used pixel gives a fatal word, and none in a discarded one.
+
+    Fails if a value that is not finite is hidden or passes with status 0, or if two
+    parts of the variance are only checked by their sum.
+    """
+    case = dict(CASES["plain"])
+    for key, value in fault.items():
+        case[key] = case[key].copy()
+        case[key][0, 1, 1] = value
+
+    def given(case, status):
+        scored = build(case).given(case["data"], status)
+        return scored.log_prob, scored.status
+
+    discard = np.zeros(SHAPE, np.int32)
+    discard[0, 1, 1] = BAD
+    for way in (given, eqx.filter_jit(given)):
+        got, status = way(case, 0 * discard)
+        np.testing.assert_equal(float(got), score)
+        assert status == word
+        got, status = way(case, discard)
+        assert jnp.isfinite(got) and status == 0
+
+
+@pytest.mark.parametrize("lost", [np.nan, np.inf, 0.0])
+def test_discarded_entries_leave_derivatives_alone(lost):
+    """A pixel without a prediction adds nothing to a derivative of another pixel.
+
+    One gain has mean and width ``t``, and the kept pixel responds to it by 1, with unit
+    noise and a unit image. So its center is ``t``, its variance is ``2 + t**2``, and
+    its solve is the inverse of that.
+
+    Fails if a response, an image or a variance is masked after the product or the root.
+    """
+    status = jnp.array([[[0, BAD]]])
+
+    def outputs(t):
+        entries = jnp.array([[[1.0, lost]]])
+        law = SetLaw(
+            0 * status,
+            status,
+            GridNoise(entries * t**0, 0 * entries),
+            entries * t**0,
+            entries[..., None],
+            Gaussian(("gain",), t[None], t[None, None]),
+            ((0,),),
+        )
+        solved = law.given(entries, status).solve(entries[..., None])
+        draw = law.sample(jax.random.key(0))
+        kept = law.center, law.variance, solved[..., 0], draw
+        return tuple(image[0, 0, 0] for image in kept)
+
+    for way in (lambda f: f, eqx.filter_jit):
+        slopes = [
+            way(jax.grad(lambda t, i=i: outputs(t)[i]))(jnp.array(1.0))
+            for i in range(4)
+        ]
+        np.testing.assert_allclose(slopes[:3], [1.0, 2.0, -2 / 9], CLOSE)
+        assert jnp.isfinite(slopes[3])
+
+
+@pytest.mark.parametrize("strength", [32.0, 256.0, 512.0])
+def test_curvature_along_a_well_measured_response(strength):
+    """A fit derivative along shared responses keeps the curvature the prior leaves.
+
+    Two nearly parallel responses are ``b + d`` and ``b - d``, with ``d`` a thousandth
+    of ``b`` that changes sign across the frame. With 8 frames, unit noise and an image
+    of 0.5, ``b`` and ``d`` are eigenvectors, so the curvature is
+    ``N b**2 / (3 + 2 N b**2)``, and the same in ``d``.
+
+    Fails if the solve takes the difference of nearly equal images only once.
+    """
+    shape = (8, 30, 30)
+    one = jnp.ones(shape)
+    pattern = strength / 1000 * one.at[:, :, 15:].set(-1.0)
+    columns = jnp.stack([strength + pattern, strength - pattern], axis=-1)
+    prior = Gaussian(("p", "q"), jnp.zeros(2), jnp.eye(2))
+    law = SetLaw(
+        0 * one,
+        jnp.zeros(shape, jnp.int32),
+        GridNoise(0.75 * one, 0.25 * one),
+        0.5 * one,
+        columns,
+        prior,
+        ((0, 1),) * 8,
+    )
+    moves = jnp.stack([strength * one, pattern], axis=-1)
+    solved = law.given(law.mean, 0).solve(moves)
+    curvature = jnp.einsum("eyxi,eyxj->ij", moves, solved)
+    power = one.size * jnp.array([strength, strength / 1000]) ** 2
+    np.testing.assert_allclose(curvature.diagonal(), power / (3 + 2 * power), 1e-9)
+    assert abs(curvature[0, 1]) < 1e-9
 
 
 def test_two_calls_equal_one():
@@ -411,16 +538,11 @@ def test_shapes_are_checked():
                 law.belief,
                 READS,
             )
+    parts = (law.mean, law.status, law.noise, law.image, law.response, law.belief)
     with pytest.raises(ValueError, match="positions in"):
-        SetLaw(
-            law.mean,
-            law.status,
-            law.noise,
-            law.image,
-            law.response,
-            law.belief,
-            ((1, 0), (1, 0), (4, 0)),
-        )
+        SetLaw(*parts, ((1, 0), (1, 0), (4, 0)))
+    with pytest.raises(TypeError, match="integer"):
+        SetLaw(*parts, ((1, 0), (1, 0), (-0.5, 0)))
     with pytest.raises(ValueError, match="data have shape"):
         law.given(case["data"][0], 0)
     with pytest.raises(ValueError, match="expected images"):
