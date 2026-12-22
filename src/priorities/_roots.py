@@ -7,6 +7,7 @@ whitened ones with four axes too and ``n`` last, and goes back with
 
 - ``constant``: the log density of data that match the model;
 - ``error``: an estimate of how far that may be off, zero where the root is exact.
+  What unknowns of many pixels add to it is for ``volume_error``.
 
 Without coupling the pixels of an exposure fall apart, and ``_PixelRoot`` is exact.
 With coupling, an exact root links each pixel to all those of the two rows before it, in
@@ -43,6 +44,8 @@ _IMAGE_LINKS = 4
 _REFINEMENTS = 2
 # Pixels whitened or solved for at a time. More of them take more memory, not less time.
 _BATCH = 1_000_000
+# Random draws in an estimate of the error of the log volume.
+_DRAWS = 4
 
 
 def pixel_root(noise, image, good):
@@ -113,6 +116,34 @@ def in_batches(function, x, size):
 
     results = jax.lax.map(one, jnp.moveaxis(x, -1, 0), batch_size=batch)
     return jnp.moveaxis(results, 0, -1)
+
+
+def volume_error(root, shared, turn):
+    """Return twice an estimate of what unknowns of many pixels add to ``error``.
+
+    The links that a chain leaves out do not change the log volume to first order, as
+    long as nothing adds them up. An offset does, along its line, and a shared unknown
+    does over the frame. So values of all of these are drawn from what the data leave
+    open, and their images are scored with the root and with the covariance itself. The
+    average difference, halved, is that first order.
+
+    Args:
+        root: The root for the pixels, coupled.
+        shared: Images of the shared unknowns in units of the prior, ``(E, ny, nx, r)``.
+        turn: The matrix ``(r, r)`` that takes these units to those of the posterior.
+    """
+    key = jax.random.key(1)
+    signs = jax.random.rademacher(key, (len(turn), _DRAWS), turn.dtype)
+    values = turn @ signs
+    images = shared @ values
+    excess = jnp.sum(values**2, axis=0) - len(turn)
+    if isinstance(root, _OffsetRoot):
+        lines, more = root.draw(images)
+        images, excess, root = images + lines, excess + more, root.inner
+    solved = root.solve(images)
+    twice = 2 * images - root.covary(solved)
+    excess = excess + jnp.einsum("eyxn,eyxn->n", solved, twice)
+    return jnp.sqrt(jnp.mean(excess**2))
 
 
 def _square(ry, rx):
@@ -278,7 +309,7 @@ class _CoupledRoot(_AbstractRoot):
         reach = tuple(size // 2 for size in noise.kernel.shape)
         self.chain = _Chain(matrix, good.shape, reach, 2, solves=False)
         self.constant = -self.chain.volume - jnp.sum(good) * _LOG_SQRT_2PI
-        self.error = self.chain.misfit
+        self.error = self.chain.error
 
     def covary(self, x):
         return self.keep(self.noise.covary(x))
@@ -319,7 +350,7 @@ class _ImageRoot(_AbstractRoot):
         shape = (1, *image.shape[1:])
         self.chain = _Chain(matrix, shape, reach, _IMAGE_LINKS, solves=True)
         self.constant = inner.constant - self.chain.volume
-        self.error = inner.error + 0.5 * self.chain.misfit**2
+        self.error = inner.error + self.chain.error
 
     @property
     def good(self):
@@ -364,14 +395,14 @@ class _Chain(eqx.Module):
 
     ``volume`` is half the log determinant of the matrix. The root turns the matrix into
     ``I + D``, where ``D`` is small and has no diagonal, so the volume is off by a
-    quarter of the sum of the squares of ``D``. ``misfit`` estimates the root of that
-    sum.
+    quarter of the sum of the squares of ``D``. ``error`` is twice that, estimated on
+    one image of random signs.
     """
 
     weights: Array  # (number of lags looked back, b, ny, nx)
     entries: Array | None  # (number of linked lags, b, ny, nx), for ``solve`` only
     volume: Array
-    misfit: Array
+    error: Array
     reach: tuple[int, int] = eqx.field(static=True)
     links: int = eqx.field(static=True)
 
@@ -387,7 +418,7 @@ class _Chain(eqx.Module):
         x = _spread_near(weights, signs, self._before)
         x = _sum_near(entries, x, self._linked, frame)
         x = _sum_near(weights, x, self._before, frame)
-        self.misfit = jnp.sqrt(jnp.sum((x - signs) ** 2))
+        self.error = 0.5 * jnp.sum((x - signs) ** 2)
 
     @property
     def _linked(self):
@@ -552,6 +583,20 @@ class _OffsetRoot(_AbstractRoot):
         images = self.inner.whiten_transposed(y[:, : -groups * size])
         values = y[:, -groups * size :].reshape(groups, size, y.shape[-1])
         return images - self.inner.solve(self._light(self._best(images, values)))
+
+    def draw(self, images):
+        """Draw offsets from what the data leave open once some images are known.
+
+        Returns:
+            The images of the offsets, and how much longer the offsets are than the
+            random signs that they are made of.
+        """
+        shape = (*self.factor.shape[:2], images.shape[-1])
+        signs = jax.random.rademacher(jax.random.key(2), shape, images.dtype)
+        free = solve_triangular(self.factor, signs, lower=True, trans=1)
+        values = free - self._best(self.inner.solve(images))
+        more = jnp.sum(values**2, axis=(0, 1)) - shape[0] * shape[1]
+        return self._light(values), more
 
 
 def _read_offsets(inner, offsets, reach, linked):

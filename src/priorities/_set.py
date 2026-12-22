@@ -24,7 +24,13 @@ from jax import Array
 from priorities._distribution import as_float
 from priorities._gaussian import Factor, Gaussian
 from priorities._law import AbstractLaw
-from priorities._roots import couple, couple_transposed, in_batches, pixel_root
+from priorities._roots import (
+    couple,
+    couple_transposed,
+    in_batches,
+    pixel_root,
+    volume_error,
+)
 
 INVALID_VARIANCE = 1 << 10
 """The noise of a pixel has a negative variance, or none at all. A kind of unknown."""
@@ -59,6 +65,14 @@ class ReadOffsets(eqx.Module):
     What a score costs grows as the square of the number of integrations. Integrations
     that enter every pixel with the same weights need only one set of offsets, with the
     standard deviation of their weighted sum.
+
+    An offset about which nothing is known gets a standard deviation of 30 times the
+    noise of a pixel. The data then fix it to a small part of that noise, and a wider
+    one only lowers the log density, by the logarithm of its width for each offset. Do
+    not make it much wider in a law with a coupling. The misfit is then a small
+    difference of large numbers, and the score is refused: from 100 times the noise at
+    a coupling of 2 percent, and from about 1,000 times at half a percent, for 110
+    rows and a shared image.
 
     Attributes:
         row: Standard deviation of a row offset in each exposure, shape ``(E,)``.
@@ -365,7 +379,8 @@ class SetLaw(AbstractLaw):
         along = jnp.einsum("eyxr,eyxn->rn", shared, solved)
         rest = miss - solve.pixels.covary(solved) - shared @ along
         left = 0.5 * jnp.abs(jnp.sum(rest * solve(rest)))
-        return -0.5 * jnp.sum(solved * rest), left + solve.pixels.error
+        error = solve.pixels.error + volume_error(solve.pixels, shared, solve.turn)
+        return -0.5 * jnp.sum(solved * rest), left + error
 
     @property
     def center(self) -> Array:
@@ -448,10 +463,13 @@ class SetLaw(AbstractLaw):
         NaN, also where the model does not predict the pixel. ``Scored.status`` holds
         every reason.
 
-        With a coupling the log density has an error, which ``Scored.error`` estimates,
-        and the score is refused if that exceeds 0.01. The belief, ``solve`` and all
-        derivatives have a relative error of the same origin, about as large as
-        ``Scored.error`` divided by the root of the number of pixels.
+        With a coupling the log density has an error. ``Scored.error`` states it, and
+        the score is refused above 0.01.
+
+        That does not speak for the belief, ``solve`` and derivatives, which are not
+        corrected. If each neighbor reads a share ``k`` of the charge, they are off by
+        about ``20 k**4`` of their size: 1e-8 at half a percent, 5e-5 at 4 percent. Each
+        derivative in the kernel itself loses another factor of about ``1 / k``.
 
         Args:
             data: Recorded data, shape ``(E, ny, nx)``.
@@ -552,8 +570,9 @@ class Scored(eqx.Module):
             After a refused score it and ``solve`` cover the usable pixels only. They
             are then for diagnosis, not a start for the next law. After a score of NaN
             they mean nothing.
-        error: Estimated error of ``log_prob``, usually too large. Zero without a
-            coupling, when everything is exact but for rounding.
+        error: Twice an estimate of the error of ``log_prob``, without rounding. It
+            compares what was computed with the covariance itself on a few random
+            images. Zero without a coupling, when everything is exact.
     """
 
     log_prob: Array
