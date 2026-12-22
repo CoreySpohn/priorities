@@ -28,6 +28,7 @@ from priorities._records import (
     Rayleigh,
     Uniform,
 )
+from priorities._set import GridNoise, Scored, SetLaw
 from priorities._transform import from_real, real_log_prob, to_real
 
 __all__ = [
@@ -36,6 +37,7 @@ __all__ = [
     "Beta",
     "Factor",
     "Gaussian",
+    "GridNoise",
     "HalfNormal",
     "LogNormal",
     "LogUniform",
@@ -43,6 +45,8 @@ __all__ = [
     "MultivariateNormal",
     "Normal",
     "Rayleigh",
+    "Scored",
+    "SetLaw",
     "TruncatedDistribution",
     "Uniform",
     "__version__",

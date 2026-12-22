@@ -9,7 +9,7 @@
 Probability distributions as [Equinox](https://docs.kidger.site/equinox/) records for
 JAX: a density, its draws and its map to the unit cube, held as array
 parameters that jit, vmap and differentiate like any other pytree. The
-runtime dependencies are `jax` and `equinox`.
+runtime dependencies are `jax`, `equinox` and `hwoutils`.
 
 ## Example
 
@@ -155,6 +155,52 @@ their docstrings name.
 These types hold one belief or one likelihood, without a batch: map them with
 `jax.vmap`. They are meant for 64-bit arrays.
 
+## Exposures that share unknowns
+
+`SetLaw` is the law of a stack of exposures on one pixel grid. A calibration that two
+visits share, a drift that links frames and a star image that two rolls share are all
+unknowns with a Gaussian prior, and each is integrated out once. A few unknowns that many
+pixels share go in `response` and `belief`. One unknown per pixel goes in `image`.
+
+```python
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
+import jax.numpy as jnp
+import priorities as pr
+
+shape = (2, 8, 8)
+spot = jnp.exp(-0.5 * (jnp.arange(8.0) - 3) ** 2) * jnp.ones(shape)
+law = pr.SetLaw(
+    mean=100 * spot,
+    status=jnp.zeros(shape, int),
+    noise=pr.GridNoise(before=100 * spot, after=jnp.full(shape, 9.0)),
+    image=jnp.full(shape, 20.0),
+    # Both exposures read one gain, whose prior width is 5 percent.
+    response=100 * spot[..., None],
+    belief=pr.Gaussian(("gain",), jnp.zeros(1), 0.05 * jnp.eye(1)),
+    reads=((0,), (0,)),
+)
+data = law.sample(jax.random.key(0))
+
+# A pixel with an unknown status is not data, whatever it holds.
+status = jnp.zeros(shape, int).at[0, 2, 2].set(1)
+scored = law.given(data.at[0, 2, 2].set(jnp.nan), status)
+assert jnp.isfinite(scored.log_prob) and scored.status == 0
+assert scored.belief.names == ("gain",)
+
+# The inverse covariance, applied to a stack of images.
+weighted = scored.solve(spot[..., None])
+assert weighted.shape == (2, 8, 8, 1) and weighted[0, 2, 2, 0] == 0
+```
+
+Start the next law from `scored.belief` to add more exposures: two calls equal one. The
+unknown of each pixel ends with the call, so exposures that share an `image` go in one
+law.
+
+## Testing a law
+
 `priorities.testing.check_law(law, key)` checks that a law draws what it scores: over
 its draws the scores average zero, and their covariance equals the information.
 `check_scores` does the same for a draw function, a log density and an information
@@ -216,10 +262,10 @@ code; pin the absolute scale of `log_prob` against one separately.
 ## Scope
 
 The package stays small on purpose. It holds distributions with the three functions
-above, and Gaussian beliefs and likelihoods. Samplers, inference, parameter trees, bijector objects and
+above, Gaussian beliefs and likelihoods, and the law of a set of exposures. Samplers, inference, parameter trees, bijector objects and
 domain-specific priors belong to the packages that use it. A test holds the
-distributions to a line budget and the package to `jax` and `equinox` as the only runtime
-dependencies.
+distributions to a line budget and the package to `jax`, `equinox` and `hwoutils` as the
+only runtime dependencies.
 
 ## Installation
 

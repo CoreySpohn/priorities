@@ -18,7 +18,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
 # The dependency list is part of the scope: tests/test_scope.py pins it.
-dependencies = ["jax>=0.8.1", "equinox>=0.13.2"]
+dependencies = ["jax>=0.8.1", "equinox>=0.13.2", "hwoutils[jax]>=4.0.0"]
 
 [project.optional-dependencies]
 dev = ["pre-commit>=3.5.0"]
@@ -26,7 +26,6 @@ test = [
     "scipy>=1.15",
     "pytest>=9.0",
     "hypothesis>=6.79.1",
-    "hwoutils[jax]>=3.0.0",
     "ineedvalidation>=1.0",
     "pytest-xdist>=3.8.0",
     "pytest-testmon>=2.0.7",

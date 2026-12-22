@@ -1,0 +1,427 @@
+"""The law of a set of exposures against a covariance matrix written out in full.
+
+The reference builds the covariance between all pixels of all exposures, removes the
+rows of the pixels that are not data, and solves in fractions, so it has no rounding of
+its own. The library never forms that matrix.
+"""
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from hwoutils.status import is_left_out, is_unknown
+from test_gaussian import exact, solve
+
+from priorities import Gaussian, GridNoise, SetLaw
+from priorities.testing import check_law, check_shifts
+
+pytestmark = pytest.mark.float64_only(reason="set laws are 64-bit by contract")
+
+SHAPE = (3, 2, 3)
+NAMES = ("gain", "drift 0", "drift 1", "unread")
+# The first two exposures share one drift value, and all of them one gain.
+READS = ((1, 0), (1, 0), (2, 0))
+BAD = 1 << 9
+LEFT_OUT = 1 << 16
+# Rounding allowed in the log density and in units of the widths of the unknowns.
+CLOSE = 1e-11
+
+
+def _case(rng, root):
+    """Every number that defines a law and its data, all of ordinary size."""
+    return {
+        "mean": rng.normal(size=SHAPE),
+        "model_status": np.zeros(SHAPE, np.int32),
+        "before": rng.uniform(0.1, 1.0, SHAPE),
+        "after": rng.uniform(0.1, 1.0, SHAPE),
+        "image": rng.normal(size=SHAPE),
+        "response": rng.normal(size=(*SHAPE, 2)),
+        "belief": rng.normal(size=4),
+        "root": root,
+        "data": rng.normal(size=SHAPE),
+        "status": np.zeros(SHAPE, np.int32),
+    }
+
+
+def _cases():
+    rng = np.random.default_rng(0)
+    root = rng.normal(size=(4, 4))
+    cases = {
+        name: _case(rng, root)
+        for name in ("plain", "bad pixels", "one known", "all known", "wide", "no data")
+    }
+    bad = cases["bad pixels"]
+    # One pixel is lost from one exposure, one is left in one exposure and one in none.
+    bad["status"][0, 0, 0] = BAD
+    bad["status"][:2, 0, 1] = BAD | LEFT_OUT
+    bad["status"][:, 1, 1] = BAD
+    # The model fails at one more. What is left out stops nothing.
+    bad["model_status"][2, 1, 2] = BAD
+    bad["model_status"][1, 1, 0] = bad["status"][2, 1, 0] = LEFT_OUT
+    lost_data = is_unknown(bad["status"])
+    lost_model = is_unknown(bad["model_status"])
+    bad["data"][lost_data] = np.nan
+    for name in ("mean", "before", "after", "image", "response"):
+        bad[name][lost_model] = np.nan
+
+    cases["one known"]["root"] = root * np.array([0.0, 1.0, 1.0, 1.0])[:, None]
+    cases["all known"]["root"] = 0 * root
+    cases["wide"]["root"] = 1e4 * root
+    cases["wide"]["image"] *= 1e4
+    cases["no data"]["status"][:] = BAD
+    return cases
+
+
+CASES = _cases()
+# What the law holds: an image, shared unknowns, or neither. Each is one program.
+FORMS = {"image and unknowns": (1, 1), "unknowns": (0, 1), "image": (1, 0)}
+FORMS["noise alone"] = (0, 0)
+
+
+def build(case, form=(1, 1)):
+    """The law of a case, without its image or its shared unknowns if so asked."""
+    with_image, with_unknowns = form
+    names, reads = (NAMES, READS) if with_unknowns else ((), ((), (), ()))
+    return SetLaw(
+        case["mean"],
+        case["model_status"],
+        GridNoise(case["before"], case["after"]),
+        case["image"] if with_image else None,
+        case["response"][..., : len(reads[0])],
+        Gaussian(names, case["belief"][: len(names)], case["root"][: len(names)]),
+        reads,
+    )
+
+
+def dense(case, form=(1, 1), linked=True):
+    """Center and covariance of the pixels, and their covariance with the unknowns.
+
+    All of it in exact fractions. With ``linked`` false, the second exposure has its own
+    unknown in every pixel.
+    """
+    with_image, with_unknowns = form
+    # A lost prediction holds NaN. Its rows are removed later, whatever they hold.
+    case = {key: exact(np.nan_to_num(value)) for key, value in case.items()}
+    response = np.zeros((*SHAPE, 4), dtype=object)
+    for e, reads in enumerate(READS):
+        for k, at in enumerate(reads):
+            response[e, ..., at] = with_unknowns * case["response"][e, ..., k]
+    response = response.reshape(-1, 4)
+    prior = case["root"] @ case["root"].T
+    center = case["mean"].ravel() + response @ case["belief"]
+    noise = np.diag((case["before"] + case["after"]).ravel())
+    image = with_image * case["image"].ravel()
+    exposure, pixel = np.divmod(np.arange(image.size), image.size // SHAPE[0])
+    shares = pixel[:, None] == pixel
+    if not linked:
+        shares &= (exposure[:, None] == 1) == (exposure == 1)
+    covariance = noise + response @ prior @ response.T + shares * np.outer(image, image)
+    return center, covariance, prior @ response.T, prior
+
+
+def condition(case, form=(1, 1), linked=True):
+    """Log density of the good pixels, and the unknowns given them, solved exactly."""
+    good = is_data(case).ravel()
+    center, covariance, cross, prior = dense(case, form, linked)
+    miss = (exact(np.nan_to_num(case["data"])).ravel() - center)[good]
+    cross = cross[:, good]
+    right = np.column_stack([miss, cross.T, exact(IMAGES.reshape(-1, 2)[good])])
+    solved, log_det = solve(covariance[np.ix_(good, good)], right)
+    chi2 = float(miss @ solved[:, 0])
+    images = np.zeros((good.size, 2))
+    images[good] = solved[:, 5:].astype(float)
+    return (
+        -0.5 * (chi2 + log_det + good.sum() * np.log(2 * np.pi)),
+        (exact(case["belief"]) + cross @ solved[:, 0]).astype(float),
+        (prior - cross @ solved[:, 1:5]).astype(float),
+        images.reshape(*SHAPE, 2),
+    )
+
+
+def assert_belief(belief, mean, covariance, label):
+    """Compare in units of the widths, and allow for the rounding of the prior."""
+    n = len(belief.names)
+    covariance = covariance[:n, :n]
+    width = np.sqrt(covariance.diagonal())
+    atol = CLOSE * np.where(width > 0, width, 1.0)
+    error = np.abs(belief.mean - mean[:n])
+    np.testing.assert_array_less(error, atol, err_msg=label)
+    error = np.abs(belief.root @ belief.root.T - covariance)
+    atol = 1e-300 + np.outer(width, width) * CLOSE
+    np.testing.assert_array_less(error, atol, err_msg=label)
+
+
+def is_data(case):
+    return ~np.asarray(is_unknown(case["status"]) | is_unknown(case["model_status"]))
+
+
+IMAGES = np.random.default_rng(1).normal(size=(*SHAPE, 2))
+
+
+@pytest.mark.parametrize("form", FORMS.values(), ids=FORMS)
+def test_scoring_equals_the_dense_covariance(form):
+    """Density, belief and solves equal those of the full matrix of all good pixels.
+
+    Fails if a response lands on the wrong unknown, if an image is drawn per
+    exposure, if a determinant or a count of pixels is lost, if a pixel that is not
+    data has any effect, or if what is only left out stops a read.
+    """
+
+    def score(case):
+        law = build(case, form)
+        scored = law.given(case["data"], case["status"])
+        images = jnp.where(is_unknown(case["status"])[..., None], jnp.nan, IMAGES)
+        solved = scored.solve(images)
+        return scored.log_prob, scored.belief, solved, scored.status
+
+    stacked = jax.tree.map(lambda *x: jnp.stack(x), *CASES.values())
+    mapped = eqx.filter_jit(jax.vmap(score))(stacked)
+    compiled = eqx.filter_jit(score)
+    for i, (name, case) in enumerate(CASES.items()):
+        wanted, mean, covariance, images = condition(case, form)
+        words = case["status"] | case["model_status"]
+        reason = np.bitwise_or.reduce(words[~np.asarray(is_unknown(case["status"]))])
+        for way, result in (
+            ("plain", score(case)),
+            ("compiled", compiled(case)),
+            ("mapped", jax.tree.map(lambda x, i=i: x[i], mapped)),
+        ):
+            label = f"{name}, {way}"
+            log_prob, belief, solved, status = result
+            assert log_prob == pytest.approx(wanted, rel=CLOSE, abs=CLOSE), label
+            assert_belief(belief, mean, covariance, label)
+            np.testing.assert_allclose(solved, images, 0, CLOSE, err_msg=label)
+            assert status == reason, label
+
+
+def test_the_status_tells_a_lost_prediction_from_a_bad_pixel():
+    """Only what the model fails to predict among the recorded pixels is reported.
+
+    Fails if a bad pixel of the record is blamed on the model, if a prediction that is
+    missing passes in silence, or if a mask is taken for status words.
+    """
+    law = build(CASES["plain"])
+    data = CASES["plain"]["data"]
+    one = np.zeros(SHAPE, np.int32)
+    one[1, 0, 2] = BAD
+    failed = eqx.tree_at(lambda law: law.status, law, jnp.asarray(one))
+
+    assert law.given(data, one).status == 0
+    assert is_unknown(failed.given(data, 0).status)
+    assert failed.given(data, one).status == 0
+    reported = law.given(data, LEFT_OUT).status
+    assert is_left_out(reported) and not is_unknown(reported)
+    assert law.log_prob(data) == law.given(data, 0).log_prob
+    with pytest.raises(TypeError, match="integer words"):
+        law.given(data, one == 0)
+
+
+def test_two_calls_equal_one():
+    """The density and the belief of a sequence equal those of one call.
+
+    The unknown that belongs to a pixel ends with the call, so each call has its own.
+    The reference for that is one matrix with two sets of them.
+
+    Fails if the second call does not start from the first one's belief, if its
+    point moves with the data, or if an evidence loses its constant.
+    """
+    case = CASES["bad pixels"]
+    status = jnp.asarray(case["status"])
+
+    def part(form, belief, exposures):
+        at = np.array(exposures)
+        whole = build(case, form)
+        law = SetLaw(
+            whole.mean[at],
+            whole.status[at],
+            GridNoise(whole.noise.before[at], whole.noise.after[at]),
+            None if whole.image is None else whole.image[at],
+            whole.response[at],
+            belief,
+            [READS[e] for e in exposures],
+        )
+        return law.given(case["data"][at], status[at])
+
+    prior = build(case).belief
+    for form in ((0, 1), (1, 1)):
+        first = part(form, prior, (0, 2))
+        second = part(form, first.belief, (1,))
+        wanted, mean, covariance, _ = condition(case, form, linked=False)
+        total = first.log_prob + second.log_prob
+        assert total == pytest.approx(wanted, rel=CLOSE), form
+        assert_belief(second.belief, mean, covariance, str(form))
+
+
+def test_the_density_is_the_evidence_of_its_belief():
+    """Data density = density at known unknowns * prior / posterior, for any of them.
+
+    Fails if the density with a known value differs from the one it is integrated
+    from, constant included.
+    """
+    case = CASES["bad pixels"]
+    law = build(case)
+    scored = law.given(case["data"], case["status"])
+    value = jnp.array([0.3, -1.0, 0.5, 2.0])
+    known = Gaussian(NAMES, value, jnp.zeros((4, 0)))
+    at_value = eqx.tree_at(lambda law: law.belief, law, known)
+    np.testing.assert_allclose(
+        scored.log_prob + scored.belief.log_prob(value),
+        at_value.given(case["data"], case["status"]).log_prob
+        + law.belief.log_prob(value),
+        rtol=CLOSE,
+    )
+
+
+def _small_law():
+    """Two exposures of two pixels that share an image, a gain and a known value."""
+    return SetLaw(
+        jnp.array([[[1.0, -0.5]], [[0.3, 2.0]]]),
+        jnp.zeros((2, 1, 2), jnp.int32),
+        GridNoise(
+            jnp.array([[[0.5, 0.7]], [[0.4, 0.9]]]),
+            jnp.array([[[0.3, 0.1]], [[0.2, 0.3]]]),
+        ),
+        jnp.array([[[0.8, -0.6]], [[1.1, 0.5]]]),
+        jnp.array([[[[0.9, 0.2], [0.5, -0.4]]], [[[0.7, 0.3], [-0.6, 0.1]]]]),
+        Gaussian(("gain", "known"), jnp.array([0.2, -0.3]), jnp.diag(jnp.r_[1.0, 0.0])),
+        ((0, 1), (0, 1)),
+    )
+
+
+def test_the_law_draws_what_it_scores():
+    """Scores average zero with the covariance of the information, for every array.
+
+    Shifting every pixel sees any coupling, so it shows that the shared unknowns are
+    drawn once. 10,000 draws reject a variance wrong by about 7 percent.
+
+    Fails if ``sample`` draws an unknown for each exposure, or swaps a variance for a
+    width.
+    """
+    law = _small_law()
+    check_law(law, jax.random.key(0))
+    check_shifts(law, jax.random.key(1))
+
+
+def test_center_and_variance_are_those_of_the_draws():
+    """The moments of each pixel equal the dense ones, and a key fixes the draw.
+
+    Fails if the variance leaves out the image or an unknown, if the center leaves
+    out the mean of the belief, or if a compiled or a mapped draw is another one.
+    """
+    for form in FORMS.values():
+        law = build(CASES["one known"], form)
+        center, covariance, _, _ = dense(CASES["one known"], form)
+        for got, want in ((law.center, center), (law.variance, covariance.diagonal())):
+            np.testing.assert_allclose(got.ravel(), want.astype(float), CLOSE)
+    law = build(CASES["one known"])
+    keys = jax.random.split(jax.random.key(0), 2)
+    draws = jnp.stack([law.sample(key) for key in keys])
+    compiled = jnp.stack([eqx.filter_jit(law.sample)(key) for key in keys])
+    np.testing.assert_allclose(compiled, draws, CLOSE)
+    np.testing.assert_allclose(jax.vmap(law.sample)(keys), draws, CLOSE)
+
+
+def test_derivatives_of_the_density():
+    """First and second derivatives equal those of the dense density, in every array.
+
+    The dense one is differentiated as a matrix, by rules that share nothing with the
+    whitened form.
+
+    Fails if a pixel that is not data sends NaN backwards, or if the derivative
+    through a determinant, a known value or the shared image is wrong.
+    """
+    leaves = ("mean", "before", "after", "image", "response", "belief", "root", "data")
+    names = ("plain", "bad pixels", "one known", "all known")
+    rng = np.random.default_rng(2)
+    along = {key: rng.normal(size=CASES["plain"][key].shape) for key in leaves}
+
+    def library(point, case):
+        return build(case | point).given(point["data"], case["status"]).log_prob
+
+    def reference(point, case):
+        good = np.flatnonzero(is_data(case))
+        full = jnp.zeros((*SHAPE, 4))
+        for e, reads in enumerate(READS):
+            full = full.at[e, ..., jnp.array(reads)].set(
+                jnp.moveaxis(point["response"][e], -1, 0)
+            )
+        full = full.reshape(-1, 4)[good]
+        center = point["mean"].ravel()[good] + full @ point["belief"]
+        half = full @ point["root"]
+        image = point["image"].ravel()[good]
+        same_pixel = good[:, None] % 6 == good % 6
+        covariance = half @ half.T + image[:, None] * image * same_pixel
+        noise = (point["before"] + point["after"]).ravel()[good]
+        covariance = covariance + jnp.diag(noise)
+        miss = point["data"].ravel()[good] - center
+        _, log_det = jnp.linalg.slogdet(covariance)
+        chi2 = miss @ jnp.linalg.solve(covariance, miss)
+        return -0.5 * (chi2 + log_det + good.size * jnp.log(2 * jnp.pi))
+
+    def derivatives(density, case):
+        point = {key: jnp.asarray(case[key]) for key in leaves}
+        slope = jax.grad(lambda point: density(point, case))
+        return jax.jvp(slope, (point,), (along,))
+
+    def ours(case):
+        return derivatives(library, case)
+
+    stacked = jax.tree.map(lambda *x: jnp.stack(x), *(CASES[name] for name in names))
+    mapped = eqx.filter_jit(jax.vmap(ours))(stacked)
+    compiled = eqx.filter_jit(ours)
+    for i, name in enumerate(names):
+        case = CASES[name]
+        wanted = derivatives(reference, case)
+        for way, result in (
+            ("plain", ours(case)),
+            ("compiled", compiled(case)),
+            ("mapped", jax.tree.map(lambda x, i=i: x[i], mapped)),
+        ):
+            for order, (got, want) in enumerate(zip(result, wanted, strict=True)):
+                for key in leaves:
+                    label = f"{name}, {way}, {key}, order {order + 1}"
+                    np.testing.assert_allclose(
+                        got[key], want[key], 0, 1e-10, err_msg=label
+                    )
+
+
+def test_shapes_are_checked():
+    """Each array must have the shape of the mean, and each read must have a name.
+
+    Fails if a wrong shape would broadcast in silence.
+    """
+    case = CASES["plain"]
+    law = build(case)
+    faults = {
+        "noise.after": {"after": case["after"][:, :1, :1]},
+        "status": {"model_status": np.int32(0)},
+        "image": {"image": case["image"][0]},
+        "response": {"response": case["response"][0]},
+        "one position per column": {"response": case["response"][..., :1]},
+    }
+    for match, fault in faults.items():
+        with pytest.raises(ValueError, match=match):
+            SetLaw(
+                case["mean"],
+                fault.get("model_status", case["model_status"]),
+                GridNoise(case["before"], fault.get("after", case["after"])),
+                fault.get("image", case["image"]),
+                fault.get("response", case["response"]),
+                law.belief,
+                READS,
+            )
+    with pytest.raises(ValueError, match="positions in"):
+        SetLaw(
+            law.mean,
+            law.status,
+            law.noise,
+            law.image,
+            law.response,
+            law.belief,
+            ((1, 0), (1, 0), (4, 0)),
+        )
+    with pytest.raises(ValueError, match="data have shape"):
+        law.given(case["data"][0], 0)
+    with pytest.raises(ValueError, match="expected images"):
+        law.given(case["data"], 0).solve(jnp.asarray(case["data"]))

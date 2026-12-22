@@ -37,7 +37,9 @@ RECORDS = {
     "MultivariateNormal",
     "Mixture",
 }
-LAWS = {"AbstractLaw", "AbstractDistribution", "Gaussian"}
+LAWS = {"AbstractLaw", "AbstractDistribution", "Gaussian", "SetLaw"}
+# What a law is built from or returns.
+PARTS = {"Factor", "GridNoise", "Scored"}
 FUNCTIONS = {"to_real", "from_real", "real_log_prob"}
 
 
@@ -59,25 +61,31 @@ def _code_lines(path):
     return len(lines - docstrings)
 
 
-def test_runtime_dependencies_are_jax_and_equinox():
-    """The package declares and imports jax and equinox, and nothing else.
+def test_runtime_dependencies_are_jax_equinox_and_hwoutils():
+    """The package declares and imports three packages, and nothing else.
 
-    Fails if a third runtime dependency is declared or imported.
+    Only the law of a set of exposures needs hwoutils, for the meaning of status words.
+
+    Fails if another runtime dependency is declared or imported, or if a distribution
+    comes to need hwoutils.
     """
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     declared = {
-        spec.split(">")[0].split("=")[0].strip() for spec in project["dependencies"]
+        spec.split(">")[0].split("[")[0].strip() for spec in project["dependencies"]
     }
-    assert declared == {"jax", "equinox"}
-    imported = set()
+    assert declared == {"jax", "equinox", "hwoutils"}
+    imported, needs_hwoutils = set(), set()
     for path in SOURCES:
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Import):
                 imported.update(alias.name.split(".")[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
                 imported.add(node.module.split(".")[0])
+                if node.module.startswith("hwoutils"):
+                    needs_hwoutils.add(path.name)
     third_party = imported - set(sys.stdlib_module_names) - {"priorities"}
-    assert third_party == {"jax", "equinox"}
+    assert third_party == {"jax", "equinox", "hwoutils"}
+    assert needs_hwoutils == {"_set.py"}
 
 
 def test_source_stays_inside_the_line_budget():
@@ -91,13 +99,14 @@ def test_source_stays_inside_the_line_budget():
 
 
 def test_public_surface_is_laws_records_and_three_functions():
-    """The exports are the laws, a likelihood, ten records and three free functions.
+    """The exports are the laws and their parts, ten records and three free functions.
 
     Fails if a record, a transform object or a function over per-distribution
     mathematics is added without a decision.
     """
-    assert set(pr.__all__) == LAWS | RECORDS | FUNCTIONS | {"Factor", "__version__"}
-    assert inspect.isclass(pr.Factor) and not issubclass(pr.Factor, pr.AbstractLaw)
+    assert set(pr.__all__) == LAWS | PARTS | RECORDS | FUNCTIONS | {"__version__"}
+    for name in PARTS:
+        assert not issubclass(getattr(pr, name), pr.AbstractLaw)
     for name in LAWS:
         assert issubclass(getattr(pr, name), pr.AbstractLaw)
     for name in RECORDS:
