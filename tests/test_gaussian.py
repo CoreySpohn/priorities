@@ -22,8 +22,8 @@ LOG_2PI = math.log(2 * math.pi)
 NAMES = ("a", "b", "c", "d")
 UNITS = np.array([1e-8, 1e6, 1.0, 1e-3])
 # Rounding allowed in units of a standard deviation, of a unit of information or of
-# the log density. The worst measured below is 5e-13.
-CLOSE = 1e-11
+# the log density. Every comparison passes at 1e-14, and some fail at 1e-15.
+CLOSE = 1e-12
 
 
 def exact(array):
