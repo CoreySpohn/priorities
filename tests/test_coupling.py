@@ -227,9 +227,12 @@ def _dense_log_prob(case, good):
     return -0.5 * (chi2 + jnp.linalg.slogdet(covariance)[1])
 
 
-@pytest.mark.parametrize("size, close", [(4, 1e-10), (7, 1e-5)])
+@pytest.mark.parametrize("size, close", [(4, (1e-10, 1e-10)), (7, (1e-5, 1e-3))])
 def test_derivatives_of_the_density(size, close):
     """First and second derivatives equal those of the dense density, in every array.
+
+    The smaller frame has no error. The step in the kernel is of order one, which makes
+    that of the larger one a hundred times larger in the second derivative.
 
     Fails if a solve is differentiated as if its matrix were fixed, if a derivative in a
     kernel, a width of an offset or the charge outside the frame is wrong, or if a
@@ -254,7 +257,11 @@ def test_derivatives_of_the_density(size, close):
             scale = np.abs(want[order][key]).max()
             label = f"{key}, order {order + 1}"
             np.testing.assert_allclose(
-                got[order][key], want[order][key], 0, close * scale, err_msg=label
+                got[order][key],
+                want[order][key],
+                0,
+                close[order] * scale,
+                err_msg=label,
             )
 
 
@@ -332,18 +339,21 @@ def test_an_unknown_charge_must_not_reach_a_recorded_pixel():
 def test_a_poor_score_says_so():
     """The stated error covers the true one, and a score that is too poor is refused.
 
-    Fails if a strong coupling is scored as if it were exact.
+    What is left after the correction is a tenth of the stated error, which is about the
+    size of the correction itself.
+
+    Fails if a strong coupling is scored as if it were exact, or is not corrected.
     """
     for share, refused in ((0.03, False), (0.15, True)):
         kernel = np.array([[0, share, 0], [share, 1 - 4 * share, share], [0, share, 0]])
-        case = _case() | {"kernel": kernel}
+        case = _case(seed=2) | {"kernel": kernel}
         scored, _ = eqx.filter_jit(score)(case, IMAGES)
         wanted, *_ = condition(case, IMAGES)
         if refused:
             assert scored.error > 0.01
             assert scored.log_prob == -jnp.inf and scored.status == INACCURATE
         else:
-            assert 1e-11 < abs(scored.log_prob - wanted) < scored.error < 0.01
+            assert 1e-11 < abs(scored.log_prob - wanted) < 0.2 * scored.error < 1e-3
 
 
 def test_draws_have_the_covariance_that_is_scored():

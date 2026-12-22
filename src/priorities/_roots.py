@@ -74,7 +74,7 @@ def couple(charge, kernel, frame):
 
     ``kernel[a, b]`` is the share that is read ``a - ky // 2`` rows and ``b - kx // 2``
     columns further on. The charge may lie on a larger grid than what is read, by up to
-    ``ky // 2`` rows and ``kx // 2`` columns on each side. Beyond it there is none.
+    ``ky // 2`` rows and ``kx // 2`` columns on every side. Beyond it there is none.
 
     Args:
         charge: Images ``(..., ny, nx, n)``, any margin included.
@@ -87,11 +87,7 @@ def couple(charge, kernel, frame):
 
 def couple_transposed(images, kernel, grid):
     """Apply the transpose of ``couple``, onto charge on a grid ``(ny, nx)``."""
-    margins = [
-        (large - small) // 2
-        for large, small in zip(grid, images.shape[-3:-1], strict=True)
-    ]
-    return couple(_pad(images, margins), kernel[::-1, ::-1], grid)
+    return couple(images, kernel[::-1, ::-1], grid)
 
 
 @eqx.filter_jit
@@ -142,7 +138,8 @@ def _sum_near(weights, images, lags, frame):
         weights: One map of weights per lag, ``(len(lags), ..., ny, nx)``.
         images: Images ``(..., ny, nx, n)``.
         lags: Steps ``(dy, dx)`` from a pixel to the neighbor.
-        frame: Shape of the result. The images may have a margin around it.
+        frame: Shape of the result, which has the same center. The images may have a
+            margin around it, or it around them.
     """
     reach = [max(abs(lag[axis]) for lag in lags) for axis in (0, 1)]
     margins = [
@@ -219,6 +216,10 @@ class _CoupledRoot(eqx.Module):
     the unknown of each pixel, which has a standard normal prior: ``I + G^T G``, with
     ``G`` the whitened image. A whitened image is then what no value of the unknowns
     explains, followed by minus the best values.
+
+    The second chain is the weaker one. It fails, and says so, where a pixel is lost in
+    every exposure and the prior of its unknown is far wider than the noise: its
+    neighbors then measure it through the coupling, but only together with themselves.
     """
 
     good: Array
@@ -248,7 +249,7 @@ class _CoupledRoot(eqx.Module):
             shape = (1, *image.shape[1:])
             self.unknowns = _Chain(information, shape, reach, _IMAGE_LINKS)
             self.constant = self.constant + self.unknowns.log_volume
-            self.error = self.error + 0.25 * self.unknowns.misfit**2
+            self.error = self.error + 0.5 * self.unknowns.misfit**2
 
     def _keep(self, images):
         return jnp.where(self.good[..., None], images, 0.0)
@@ -315,7 +316,8 @@ class _Chain(eqx.Module):
 
     The root turns the matrix into ``I + D``, where ``D`` is small and has no diagonal.
     ``misfit`` estimates the length of ``D``, the root of the sum of its squares. The
-    log volume is off by a quarter of its square.
+    log volume alone is off by about a quarter of its square. A law that also holds
+    offsets adds up links along whole lines, and may be off by a tenth of ``misfit``.
     """
 
     weights: Array  # (number of lags looked back, b, ny, nx)
