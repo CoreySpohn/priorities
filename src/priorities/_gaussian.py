@@ -10,6 +10,16 @@ depend on units. Such a decision is a constant to a derivative. Where it finds f
 directions, their projector is added to the matrix before it is factorized. That keeps
 the factorization regular and leaves the first derivative of the result exact. Without
 flat directions nothing is added, and derivatives of every order are exact.
+
+First derivatives are exact everywhere, and all derivatives of ``Gaussian.given`` are.
+Second derivatives are wrong, without a warning, in these places:
+
+- ``Gaussian.select``, when it narrows the root and the coordinates it keeps are
+  known or tied to each other;
+- ``Gaussian.log_prob``, in the root, when neither the rows nor the columns of the
+  root are independent, as for a square root with a known coordinate;
+- ``Factor.marginalize`` with something kept, when the kept coordinates are open or
+  the best fit leaves no misfit.
 """
 
 import equinox as eqx
@@ -22,6 +32,9 @@ from jax.scipy.linalg import solve_triangular
 from priorities._distribution import as_float
 from priorities._law import AbstractLaw
 from priorities._records import _LOG_SQRT_2PI
+
+# Share of a flat direction, at unit scale, above which a coordinate is always open.
+_SHARE_TOL = 1e-8  # tol: algorithm, entry of a unit vector
 
 
 def _positions(names, wanted):
@@ -62,6 +75,15 @@ def _flat_directions(columns):
     flat = values <= floor
     resolved = jnp.min(jnp.where(flat, jnp.inf, values), initial=jnp.inf)
     return jnp.where(flat, vectors.T, 0.0), floor / resolved
+
+
+def _touched(flat, blur):
+    """Say which coordinates take part in a flat direction.
+
+    An entry within the error of the directions counts as zero, unless that error is
+    itself large. Then the coordinate may well be open, and is called so.
+    """
+    return jnp.linalg.norm(flat, axis=1) > jnp.minimum(blur, _SHARE_TOL)
 
 
 def _triangularize(columns, flat):
@@ -105,6 +127,10 @@ class Gaussian(AbstractLaw):
     A row of zeros in the root is a known value, and a root of zeros is a known state.
     The root needs no particular shape, and may have no columns at all.
 
+    To carry a belief through ``jax.lax.scan``, start from a square root, of zeros if
+    the state is known, and end each step with ``select`` of the same names. Added
+    noise widens the root, and ``select`` brings it back to a square.
+
     Attributes:
         names: The coordinates, in order. Static.
         mean: Means, shape ``(n,)``.
@@ -139,6 +165,7 @@ class Gaussian(AbstractLaw):
         the one on the support, the values that ``sample`` can return: a known
         coordinate contributes a probability of one, and coordinates tied to each
         other are measured by length along the support, as with a pseudo-determinant.
+        A known coordinate must match exactly, and tied ones to rounding.
 
         Args:
             value: Values of shape ``(n,)``.
@@ -146,27 +173,35 @@ class Gaussian(AbstractLaw):
         Returns:
             The log density, and negative infinity off the support.
         """
-        scale = _peak(self.root.T)
-        columns = self.root.T / scale
-        tied, blur = _flat_directions(columns)
-        away = (value - self.mean) / scale
+        root = self.select(self.names).root
+        scale = _peak(root.T)
+        rows = root / scale[:, None]
+        unused, _ = _flat_directions(rows)
+        q, r = _triangularize(rows, unused)
+        known = jnp.all(self.root == 0, axis=1)
+        away = jnp.where(known, 0.0, (value - self.mean) / scale)
+        z = solve_triangular(r, q.T @ away)
 
-        # Rounding of the value and the mean, and of the support itself.
-        size = jnp.max(jnp.abs(away), initial=0.0)
-        digits = (jnp.abs(value) + jnp.abs(self.mean)) / scale
-        slack = blur * size + _floor(columns) * jnp.max(digits, initial=0.0)
-        outside = jnp.any(jnp.abs(tied.T @ away) > slack)
+        # A known value has no rounding. A tied one has that of the values it is tied
+        # to, and the solution above has that of a distance in widths.
+        ties = jnp.abs(jnp.eye(len(q)) - q @ q.T)
+        digits = ties @ ((jnp.abs(value) + jnp.abs(self.mean)) / scale)
+        slack = _floor(rows) * (digits + jnp.max(jnp.abs(away), initial=0.0))
+        missed = jnp.abs(away - rows @ z) > slack
+        outside = jnp.any(jnp.where(known, value != self.mean, missed))
 
-        # Rows that complete the support to all of space with unit volume, measured
-        # in the units of the coordinates and not in the scaled ones.
-        free = jnp.all(tied == 0, axis=0)
-        across, triangle = _triangularize(tied / scale[:, None], jnp.diag(1.0 * free))
-        completion = solve_triangular(triangle, (across / scale[:, None]).T)
-        q, r = _triangularize(columns, completion.T)
-
-        white = q @ solve_triangular(r, away, trans=1)
-        volume = jnp.sum(jnp.log(scale)) + _log_volume(triangle) + _log_volume(r)
-        out = -0.5 * white @ white - volume - jnp.sum(free) * _LOG_SQRT_2PI
+        # The volume is one of values, so it comes from rows in their own units. The
+        # small ones would drown in the rounding of the large ones. So the large ones
+        # go first, and the columns are turned to make the rows a triangle, whose
+        # zeros are exact.
+        order = jnp.argsort(jnp.where(known, jnp.inf, -scale))
+        turn, _ = jnp.linalg.qr(stop_gradient(rows[order]).T)
+        turned = (rows - rows @ unused @ unused.T)[order] @ turn
+        noise = jnp.where(jnp.abs(turned) <= _floor(rows), turned, 0.0)
+        turned = (turned - stop_gradient(noise)) * scale[order, None]
+        _, triangle = _triangularize(turned, turn.T @ unused)
+        rank = jnp.sum(jnp.all(unused == 0, axis=0))
+        out = -0.5 * z @ z - _log_volume(triangle) - rank * _LOG_SQRT_2PI
         return jnp.where(outside, -jnp.inf, out)
 
     def select(self, names) -> "Gaussian":
@@ -174,7 +209,7 @@ class Gaussian(AbstractLaw):
 
         The root gets at most as many columns as there are coordinates. When it
         shrinks and some coordinates are known or tied to each other, second
-        derivatives through it are not exact.
+        derivatives through it are wrong.
 
         Args:
             names: Coordinates to keep, in the order wanted.
@@ -219,6 +254,10 @@ class Factor(eqx.Module):
     function of ``u`` and not a law of ``u``: a direction that the rows do not see
     is flat, and a coordinate that the data do not touch has a column of zeros.
 
+    Expand near the fit. The misfit is a small difference of numbers as large as
+    ``rhs``, so a log likelihood is good to a few ``eps`` times the length of ``rhs``
+    times the misfit: about 1e-7 for a point 1e9 widths from the data.
+
     Attributes:
         names: The coordinates, in order. Static.
         point: Where the model was expanded, shape ``(n,)``.
@@ -243,70 +282,17 @@ class Factor(eqx.Module):
             raise ValueError(f"constant must be a scalar, got {self.constant.shape}")
         _check_names(self.names, self.point.shape, self.rows.shape[1:])
 
-    @classmethod
-    def from_information(cls, names, point, information, score, constant) -> "Factor":
-        """Build a factor from a log likelihood expanded to second order.
-
-        The information may be singular. A direction whose information is below
-        rounding, relative to that of the coordinates it combines, becomes
-        exactly flat. The information squares the rows, so it resolves a direction
-        only down to about 1e-7 of its coordinates, and with few digits near that,
-        where rows reach 1e-14.
-
-        Args:
-            names: The coordinates.
-            point: Where the log likelihood was expanded, shape ``(n,)``.
-            information: Its negative curvature there, shape ``(n, n)``.
-            score: Its gradient there, shape ``(n,)``.
-            constant: Its value there. The field of the same name is the value
-                at the peak, which is higher.
-
-        Returns:
-            A factor with ``n`` rows. All its numbers are NaN when no factor
-            has this expansion: the information is indefinite, or the score has a
-            slope along a flat direction.
-
-        Raises:
-            ValueError: That happens outside a transformation.
-        """
-        information, score = as_float(information), as_float(score)
-        information = (information + information.T) / 2
-        diagonal = jnp.diagonal(information)
-        scale = stop_gradient(jnp.sqrt(jnp.where(diagonal > 0, diagonal, 1.0)))
-        scaled, slope = information / scale[:, None] / scale, score / scale
-
-        values, vectors = jnp.linalg.eigh(stop_gradient(scaled))
-        floor = _floor(scaled)
-        flat = jnp.where(values <= floor, vectors, 0.0)
-        largest = 1 + jnp.max(jnp.abs(slope), initial=0.0)
-        empty = diagonal == 0
-        valid = (
-            jnp.all(values >= -floor)
-            & jnp.all(jnp.abs(flat.T @ slope) <= jnp.sqrt(floor) * largest)
-            & jnp.all(~empty | ((score == 0) & jnp.all(information == 0, axis=1)))
-        )
-        if not isinstance(valid, jax.core.Tracer) and not bool(valid):
-            raise ValueError(
-                "information must be finite and positive semidefinite, and the "
-                "score zero along its flat directions"
-            )
-
-        r = jnp.linalg.cholesky(scaled + flat @ flat.T).T
-        resolved = scaled - stop_gradient(scaled @ flat @ flat.T)
-        rows = solve_triangular(r, resolved, trans=1) * scale
-        rhs = solve_triangular(r, slope, trans=1)
-        rows, rhs, peak = (
-            jnp.where(valid, x, jnp.nan)
-            for x in (rows, rhs, constant + 0.5 * rhs @ rhs)
-        )
-        return cls(names, point, rows, rhs, peak)
-
     def add(self, other: "Factor") -> "Factor":
         """Combine with independent data.
 
         The sum is expanded about this factor's point. The other one is moved
         there exactly. Coordinates that only the other one names come last, at
         its point.
+
+        The rows of the sum are those of both, so they grow. In ``jax.lax.scan``,
+        carry a factor with one row more than it has names, all zero at the start,
+        and end each step with ``total.add(one).marginalize(names)``, with the same
+        names in the same order.
 
         Args:
             other: What the other data say, about any coordinates.
@@ -338,10 +324,10 @@ class Factor(eqx.Module):
         both open.
 
         Returns:
-            Booleans of shape ``(n,)``.
+            Booleans of shape ``(n,)``. At least one is true exactly when the full
+            integral, ``marginalize(()).constant``, is infinite.
         """
-        directions, blur = _flat_directions(self.rows / _peak(self.rows))
-        return jnp.linalg.norm(directions, axis=1) > blur
+        return _touched(*_flat_directions(self.rows / _peak(self.rows)))
 
     def marginalize(self, keep) -> "Factor":
         """Integrate over every coordinate that is not kept, with uniform weight.
@@ -358,8 +344,10 @@ class Factor(eqx.Module):
             it has no rows and the constant is the log of the full integral.
             When the data leave open what is integrated, the integral diverges
             and the constant is infinite. The rows are then those of the best
-            fit over the lost coordinates. Second derivatives are exact only when
-            the data leave none of the kept coordinates open.
+            fit over the lost coordinates.
+
+        Second derivatives are wrong when the kept coordinates are open, or when
+        the best fit leaves no misfit.
         """
         keep = tuple(keep)
         kept = _positions(self.names, keep)
@@ -400,11 +388,11 @@ class Factor(eqx.Module):
         """
         scale = _peak(self.rows)
         columns = self.rows / scale
-        directions, _ = _flat_directions(columns)
+        directions, blur = _flat_directions(columns)
         q, r = _triangularize(columns, directions)
         root = solve_triangular(r, jnp.eye(len(self.names)))
         away = root @ (q.T @ self.rhs)
-        opened = self.flat()
+        opened = _touched(directions, blur)
         return Gaussian(
             self.names,
             jnp.where(opened, jnp.nan, self.point + away / scale),

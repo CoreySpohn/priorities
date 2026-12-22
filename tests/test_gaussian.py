@@ -6,6 +6,7 @@ carry no rounding of their own, whatever the units. The library works on roots.
 
 import math
 from fractions import Fraction
+from itertools import permutations
 
 import equinox as eqx
 import jax
@@ -237,56 +238,6 @@ def test_adding_moves_the_other_point_and_joins_the_names():
             )
 
 
-def test_an_expansion_becomes_a_factor():
-    """Rows built from an information, singular or not, give back its expansion.
-
-    Fails if a singular information is regularized, if the constant is not moved from
-    the point to the peak, or if a flat direction is left with noise in it.
-    """
-
-    def build(mean, root, point, rows, rhs):
-        # An expansion takes the data only through the products.
-        return Factor.from_information(NAMES, point, rows.T @ rows, rows.T @ rhs, 2.0)
-
-    for label, case, factor in in_every_way(build):
-        rows, rhs = case[3], case[4]
-        value, slope, curvature = expansion(factor)
-        scale = np.sqrt((rows**2).sum(axis=0))
-        scale = np.where(scale > 0, scale, 1.0)
-        size = 1 + rhs @ rhs
-        assert float(value) == pytest.approx(2.0, abs=1e-15 * size), label
-        error = (curvature - rows.T @ rows) / np.outer(scale, scale)
-        assert np.abs(error).max() < CLOSE, label
-        assert (np.abs(slope - rows.T @ rhs) / scale).max() < CLOSE * size**0.5, label
-        assert factor.flat().tolist() == ["flat" in label and n != "d" for n in NAMES]
-        whole = factor.marginalize(()).constant
-        assert np.isinf(whole) == ("flat" in label), label
-
-
-@pytest.mark.parametrize(
-    "information, score",
-    [
-        ([[1.0, 2.0], [2.0, 1.0]], [0.0, 0.0]),
-        ([[1.0, 1.0], [1.0, 1.0]], [1.0, -1.0]),
-        ([[1.0, 0.0], [0.0, 0.0]], [1.0, 1e-20]),
-        ([[1.0, 0.0], [0.0, np.nan]], [0.0, 0.0]),
-    ],
-    ids=["indefinite", "slope along a flat direction", "slope unseen", "nan"],
-)
-def test_an_expansion_that_is_no_factor_is_refused(information, score):
-    """Fails if a negative curvature or an unbounded likelihood is quietly clipped."""
-
-    def build(h, g):
-        return Factor.from_information(("a", "b"), jnp.zeros(2), h, g, 0.0)
-
-    h, g = jnp.array(information), jnp.array(score)
-    with pytest.raises(ValueError, match="positive semidefinite"):
-        build(h, g)
-    refused = eqx.filter_jit(build)(h, g)
-    for part in (refused.rows, refused.rhs, refused.constant):
-        assert np.isnan(part).all()
-
-
 FLAT = {
     "duplicated column": [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]],
     "three combinations": [[1.0, 5.0, 1.0], [0.0, 1.0, 1.0]],
@@ -296,8 +247,7 @@ FLAT = {
 
 
 @pytest.mark.parametrize("rows", FLAT.values(), ids=FLAT)
-@pytest.mark.parametrize("squared", [False, True], ids=["rows", "information"])
-def test_a_flat_direction_stays_flat_in_every_order(rows, squared):
+def test_a_flat_direction_stays_flat_in_every_order(rows):
     """An integral that diverges is infinite, whichever coordinate goes first.
 
     Fails if the rounding left by one integration is taken for a weak measurement by
@@ -305,11 +255,7 @@ def test_a_flat_direction_stays_flat_in_every_order(rows, squared):
     """
     rows = jnp.array(rows)
     names = NAMES[: rows.shape[1]]
-    point, zero = jnp.zeros(len(names)), jnp.zeros(len(rows))
-    if squared:
-        factor = Factor.from_information(names, point, rows.T @ rows, point, 0.0)
-    else:
-        factor = Factor(names, point, rows, zero, 0.0)
+    factor = Factor(names, jnp.zeros(len(names)), rows, jnp.zeros(len(rows)), 0.0)
     assert factor.flat().all()
     assert float(factor.marginalize(()).constant) == math.inf
     one_by_one = eqx.filter_jit(lambda f, order: _peel(f, order))
@@ -389,6 +335,28 @@ def test_a_factor_read_as_a_belief():
         assert np.abs(error).max() < CLOSE, label
 
 
+@pytest.mark.parametrize("weak", [1e-8, 1e-14, 9e-15, 8.5e-15, 8e-15, 0.0])
+def test_one_decision_on_rank_serves_every_reading(weak):
+    """Two equal columns are open, however weak a third measurement is.
+
+    Around 1e-14 the third direction is barely resolved, and the computed flat
+    direction is then as uncertain as it is large. Fails if a coordinate comes back
+    finite there while the integral is infinite.
+    """
+    rows = [[1.0, 1.0, 1.0], [0.0, weak, 0.0], [0.0, 0.0, 0.0]]
+    factor = Factor(("a", "b", "c"), jnp.zeros(3), rows, [1.0, 0.0, 0.0], 0.0)
+
+    def read(factor):
+        belief = factor.gaussian()
+        return factor.flat(), belief.mean, belief.root, factor.marginalize(()).constant
+
+    for flat, mean, root, constant in (read(factor), eqx.filter_jit(read)(factor)):
+        assert float(constant) == math.inf
+        assert flat[0] and flat[2]
+        np.testing.assert_array_equal(np.isnan(mean), flat)
+        np.testing.assert_array_equal(np.isnan(root).any(axis=1), flat)
+
+
 def test_the_density_of_a_belief():
     """The density equals the dense one, and the one on the support when singular.
 
@@ -423,6 +391,64 @@ def test_the_density_of_a_belief():
         wanted = -0.5 * float(away @ solved[:, 0]) - 0.5 * log_det - 2 * LOG_2PI
         assert float(first) == pytest.approx(wanted, rel=1e-9), label
     assert singular == 12
+
+
+@pytest.mark.parametrize("columns", [0, 1, 2])
+def test_a_known_value_must_match_exactly(columns):
+    """The size of one coordinate allows no error in another one that is known.
+
+    Tied coordinates do share the rounding of their values, or a law would refuse its
+    own draws. Fails if one tolerance serves all coordinates.
+    """
+    root = jnp.zeros((2, 2)).at[0, 0].set(columns)[:, :columns]
+    belief = Gaussian(("a", "b"), [1e12, 0.0], root)
+    assert np.isfinite(belief.log_prob(jnp.array([1e12, 0.0])))
+    for off in (1e-3, 1e-300):
+        assert float(belief.log_prob(jnp.array([1e12, off]))) == -math.inf
+
+    tied = Gaussian(
+        ("a", "b", "c"), [1e12, 0.0, 0.0], [[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
+    )
+    draws = jax.vmap(tied.sample)(jax.random.split(jax.random.key(0), 50))
+    assert np.isfinite(jax.vmap(tied.log_prob)(draws)).all()
+    assert float(tied.log_prob(draws[0] + jnp.array([0.0, 0.1, 0.0]))) == -math.inf
+
+
+def test_the_volume_of_a_support_does_not_depend_on_order():
+    """A line and a plane in any order of very different units keep length and area.
+
+    Fails if the volume is computed at unit scale and converted afterwards.
+    """
+    line = np.array([[1e12], [1e12], [1e-12], [0.0]])
+    plane = np.array([[1e6, 2e6], [1e6, -1e6], [3e-6, 1e-6], [0.0, 0.0]])
+    density = eqx.filter_jit(
+        jax.vmap(
+            lambda root: Gaussian(NAMES, jnp.zeros(4), root).log_prob(jnp.zeros(4))
+        )
+    )
+    orders = [list(order) for order in permutations(range(4))]
+    for root, volume in ((line, math.sqrt(2) * 1e12), (plane, 3e12)):
+        wanted = -0.5 * root.shape[1] * LOG_2PI - math.log(volume)
+        found = density(jnp.stack([root[order] for order in orders]))
+        np.testing.assert_allclose(found, wanted, rtol=1e-13)
+
+
+def test_the_volume_with_known_values_in_mixed_units():
+    """Forty coordinates, eight of them known, in units from 1e-9 to 1e9.
+
+    The reference takes the units out by hand. Fails if a small coordinate drowns in
+    the rounding of a large one.
+    """
+    rng = np.random.default_rng(5)
+    size, units = 40, 10 ** rng.uniform(-9, 9, 40)
+    root = np.eye(size) + 0.05 * rng.normal(size=(size, size))
+    root[::5] = 0
+    free = np.flatnonzero(root.any(axis=1))
+    law = multivariate_normal(cov=root[free] @ root[free].T)
+    wanted = law.logpdf(np.zeros(len(free))) - np.log(units[free]).sum()
+    names = [f"u{i}" for i in range(size)]
+    belief = Gaussian(names, np.zeros(size), root * units[:, None])
+    assert float(belief.log_prob(belief.mean)) == pytest.approx(wanted, abs=1e-11)
 
 
 def test_belief_and_data_trade_places():
@@ -523,15 +549,6 @@ ROUTES = {
     "given, one row at a time": lambda prior, factor: _row_by_row(prior, factor),
     "select, then given": lambda prior, factor: prior.select(factor.names).given(
         factor
-    )[1],
-    "from information": lambda prior, factor: prior.given(
-        Factor.from_information(
-            factor.names,
-            factor.point,
-            factor.rows.T @ factor.rows,
-            factor.rows.T @ factor.rhs,
-            factor.constant - 0.5 * factor.rhs @ factor.rhs,
-        )
     )[1],
     "marginalize, then given": lambda prior, factor: prior.given(
         factor.marginalize(factor.names)
@@ -709,8 +726,8 @@ def test_offsets_shared_by_rows_and_columns(alternating):
     """An image with row, column and alternating offsets scores as its covariance says.
 
     The pixels say nothing about a constant moved from the rows to the columns, so
-    their information on the offsets is singular, and an amplitude of zero is a known
-    value. Neither needs a special case. Fails if either is regularized.
+    their rows are dependent, and an amplitude of zero is a known value. Neither needs
+    a special case. Fails if either is regularized.
     """
     ny, nx = 4, 5
     rng = np.random.default_rng(3)
@@ -722,11 +739,9 @@ def test_offsets_shared_by_rows_and_columns(alternating):
     names = [f"offset{i}" for i in range(len(widths))]
     zero = np.zeros(len(widths))
 
-    weighted = basis / variance[:, None]
-    white = -0.5 * np.sum(image**2 / variance + np.log(2 * np.pi * variance))
-    factor = Factor.from_information(
-        names, zero, basis.T @ weighted, weighted.T @ image, white
-    )
+    sd = np.sqrt(variance)
+    white = -0.5 * np.sum(np.log(2 * np.pi * variance))
+    factor = Factor(names, zero, basis / sd[:, None], image / sd, white)
     assert factor.flat().all()
     offsets, evidence = Gaussian(names, zero, np.diag(widths)).given(factor)
 
