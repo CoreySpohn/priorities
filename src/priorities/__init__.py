@@ -29,10 +29,18 @@ from priorities._records import (
     Rayleigh,
     Uniform,
 )
-from priorities._set import INVALID_VARIANCE, GridNoise, Scored, SetLaw
+from priorities._set import (
+    INACCURATE,
+    INVALID_VARIANCE,
+    GridNoise,
+    ReadOffsets,
+    Scored,
+    SetLaw,
+)
 from priorities._transform import from_real, real_log_prob, to_real
 
 __all__ = [
+    "INACCURATE",
     "INVALID_VARIANCE",
     "AbstractDistribution",
     "AbstractLaw",
@@ -49,6 +57,7 @@ __all__ = [
     "Path",
     "Process",
     "Rayleigh",
+    "ReadOffsets",
     "Scored",
     "SetLaw",
     "TruncatedDistribution",

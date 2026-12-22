@@ -39,7 +39,8 @@ RECORDS = {
 }
 LAWS = {"AbstractLaw", "AbstractDistribution", "Gaussian", "SetLaw"}
 # What a law is built from or returns.
-PARTS = {"Factor", "GridNoise", "Path", "Process", "Scored"}
+PARTS = {"Factor", "GridNoise", "Path", "Process", "ReadOffsets", "Scored"}
+STATUS = {"INACCURATE", "INVALID_VARIANCE"}
 FUNCTIONS = {"to_real", "from_real", "real_log_prob"}
 
 
@@ -105,7 +106,7 @@ def test_public_surface_is_laws_records_and_three_functions():
     mathematics is added without a decision.
     """
     assert set(pr.__all__) == (
-        LAWS | PARTS | RECORDS | FUNCTIONS | {"INVALID_VARIANCE", "__version__"}
+        LAWS | PARTS | STATUS | RECORDS | FUNCTIONS | {"__version__"}
     )
     for name in PARTS:
         assert not issubclass(getattr(pr, name), pr.AbstractLaw)
