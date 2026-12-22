@@ -39,6 +39,7 @@ from priorities._set import (
     SetLaw,
 )
 from priorities._transform import from_real, real_log_prob, to_real
+from priorities._windows import window_correlation
 
 __all__ = [
     "INACCURATE",
@@ -68,4 +69,5 @@ __all__ = [
     "from_real",
     "real_log_prob",
     "to_real",
+    "window_correlation",
 ]
