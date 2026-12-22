@@ -38,8 +38,8 @@ _IMAGE_LINKS = 4
 # Steps of refinement in a solve for the shared image. A badly measured pixel next to
 # good ones needs them when the prior of the image is wide.
 _REFINEMENTS = 2
-# Images whitened or solved for at a time. More of them only take more memory.
-_BATCH = 10
+# Pixels whitened or solved for at a time. More of them take more memory, not less time.
+_BATCH = 1_000_000
 
 
 def pixel_root(noise, image, good):
@@ -98,14 +98,15 @@ def in_batches(function, x):
         function: Function from ``(..., n)`` to an array whose last axis is ``n`` too.
         x: Images ``(..., n)``.
     """
-    if x.shape[-1] <= _BATCH:
+    batch = max(_BATCH // math.prod(x.shape[:-1]), 1)
+    if x.shape[-1] <= batch:
         return function(x)
 
     @jax.checkpoint
     def one(image):
         return function(image[..., None])[..., 0]
 
-    results = jax.lax.map(one, jnp.moveaxis(x, -1, 0), batch_size=_BATCH)
+    results = jax.lax.map(one, jnp.moveaxis(x, -1, 0), batch_size=batch)
     return jnp.moveaxis(results, 0, -1)
 
 
@@ -519,7 +520,7 @@ def _read_offsets(inner, offsets, reach, linked):
         """Add the columns of the offsets in a pattern, each seen in its window."""
         values = jnp.broadcast_to(each * pattern[:, None], (groups, sets, length, sets))
         images = offsets.images(values, frame)
-        seen = inner.solve(images)
+        seen = in_batches(inner.solve, images)
         found = offsets.collect(seen, *windows)
         return matrix.at[..., columns].add(found.reshape(*values.shape, len(columns)))
 
