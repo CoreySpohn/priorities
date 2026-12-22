@@ -136,6 +136,11 @@ class Process(eqx.Module):
     def spread(self, start: Gaussian, duration_s: Array) -> Array:
         """Return an (M, M) root of expected scatter about the window mean.
 
+        For one history, take the average over the window of the products of its
+        departures from its own window mean, for each pair of modes. The result is a
+        root of the expectation of that matrix, in the order of ``names``. It is zero
+        for a window of no duration.
+
         ``start`` must cover all process modes and be predicted before using
         the window's data. The expansion point must stay independent of
         those data. A known displacement contributes through its decay,
@@ -199,7 +204,8 @@ class Path(eqx.Module):
     def window(self, start_s: Array, stop_s: Array) -> Array:
         """Average each mode between two times in seconds from the epoch.
 
-        Edges round to the nearest 2**-27 seconds (about 7.45 ns). Coincident
+        Times lie within 2**32 seconds (136 years) of the epoch. Edges round to the
+        nearest 2**-27 seconds (about 7.45 ns), halves to even. Coincident
         edges return the value there. For a positive rounded duration, time
         derivatives are those of the continuous average at the rounded edges.
         """

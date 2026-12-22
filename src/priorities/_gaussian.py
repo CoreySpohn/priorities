@@ -131,6 +131,10 @@ class Gaussian(AbstractLaw):
     the state is known, and end each step with ``select`` of the same names. Added
     noise widens the root, and ``select`` brings it back to a square.
 
+    A direction counts as known when its width, with every row of the root scaled to
+    order one, is below ten times the rounding of one times the size of the root. Two
+    coordinates that differ by less than that are tied to each other.
+
     Attributes:
         names: The coordinates, in order. Static.
         mean: Means, shape ``(n,)``.
@@ -183,10 +187,13 @@ class Gaussian(AbstractLaw):
         z = solve_triangular(r, q.T @ away)
 
         # A known value has no rounding. A tied one has that of the values it is tied
-        # to, and the solution above has that of a distance in widths.
+        # to, and the solution above has that of a distance in widths. Two nearly equal
+        # columns with large and opposite steps cancel, and leave the rounding of both.
         ties = jnp.abs(jnp.eye(len(q)) - q @ q.T)
         digits = ties @ ((jnp.abs(value) + jnp.abs(self.mean)) / scale)
-        slack = _floor(rows) * (digits + jnp.max(jnp.abs(away), initial=0.0))
+        steps = jnp.abs(rows) @ jnp.abs(z)
+        size = jnp.max(jnp.abs(away), initial=0.0) + jnp.max(steps, initial=0.0)
+        slack = _floor(rows) * (digits + size)
         missed = jnp.abs(away - rows @ z) > slack
         outside = jnp.any(jnp.where(known, value != self.mean, missed))
 

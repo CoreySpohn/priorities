@@ -165,6 +165,10 @@ class SetLaw(AbstractLaw):
     def sample(self, key: Array) -> Array:
         """Draw the data of all exposures, with the unknowns drawn once.
 
+        The value per pixel behind ``image`` is drawn anew at every call. It is not part
+        of ``belief``, so a known belief does not fix it. To draw two sets that share a
+        star image, put that image into ``mean``.
+
         Args:
             key: PRNG key.
 
@@ -200,7 +204,8 @@ class SetLaw(AbstractLaw):
         The score is refused, with negative infinity, when the model does not predict
         a recorded pixel or gives it an invalid variance. A model could otherwise win by
         predicting less. A value that is not finite is not hidden: it makes the score
-        NaN. ``Scored.status`` holds the reason in each case.
+        NaN, also where the model does not predict the pixel. ``Scored.status`` holds
+        every reason.
 
         Args:
             data: Recorded data, shape ``(E, ny, nx)``.
@@ -258,7 +263,8 @@ class Scored(eqx.Module):
             ``hwoutils.status.NONFINITE``.
         belief: The unknowns after the data, relative to the same point as before.
             After a refused score it and ``solve`` cover the usable pixels only. They
-            are then for diagnosis, not a start for the next law.
+            are then for diagnosis, not a start for the next law. After a score of NaN
+            they mean nothing.
     """
 
     log_prob: Array

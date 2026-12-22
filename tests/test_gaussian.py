@@ -767,3 +767,25 @@ def test_names_and_shapes_are_checked():
         belief.select(("a", "a"))
     with pytest.raises(ValueError, match="one entry"):
         Gaussian(("a",), [0.0, 0.0], np.eye(2))
+
+
+@pytest.mark.parametrize("tied", [False, True])
+@pytest.mark.parametrize("apart", [1e-1, 1e-3, 1e-5])
+def test_a_law_accepts_what_it_draws_when_two_columns_nearly_cancel(apart, tied):
+    """Two strongly correlated coordinates, with or without a copy of the first.
+
+    The closed form is the change of variables: minus the log of the area that the root
+    spans, and half the squared length of the draw in widths.
+    """
+    root = np.array([[1.0, 1.0], [1.0, 1.0 + apart]])
+    root = root[[0, 0, 1]] if tied else root
+    law = Gaussian(tuple("abc"[: len(root)]), np.full(len(root), 3.0), root)
+    draws = jax.vmap(law.sample)(jax.random.split(jax.random.key(31), 4096))
+    density = np.asarray(jax.vmap(law.log_prob)(draws))
+    steps = np.linalg.lstsq(root, (np.asarray(draws) - 3.0).T, rcond=None)[0]
+    area = np.linalg.svd(root, compute_uv=False).prod()
+    expected = -np.log(2 * np.pi * area) - 0.5 * np.sum(steps**2, axis=0)
+    np.testing.assert_allclose(density, expected, rtol=0, atol=1e-14 / apart)
+    if tied:
+        broken = draws.at[:, 0].add(1e-4 * apart)
+        assert np.all(np.isneginf(jax.vmap(law.log_prob)(broken)))
