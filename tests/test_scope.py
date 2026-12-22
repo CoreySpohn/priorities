@@ -65,10 +65,12 @@ def _code_lines(path):
 def test_runtime_dependencies_are_jax_equinox_and_hwoutils():
     """The package declares and imports three packages, and nothing else.
 
-    Only the law of a set of exposures needs hwoutils, for the meaning of status words.
+    The law of a set of exposures needs hwoutils for the meaning of status words. The
+    Gaussian law and the testing helpers take their decompositions from it, so that a
+    NaN is kept.
 
-    Fails if another runtime dependency is declared or imported, or if a distribution
-    comes to need hwoutils.
+    Fails if another runtime dependency is declared or imported, or if the set of
+    modules that need hwoutils changes.
     """
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     declared = {
@@ -86,7 +88,7 @@ def test_runtime_dependencies_are_jax_equinox_and_hwoutils():
                     needs_hwoutils.add(path.name)
     third_party = imported - set(sys.stdlib_module_names) - {"priorities"}
     assert third_party == {"jax", "equinox", "hwoutils"}
-    assert needs_hwoutils == {"_set.py"}
+    assert needs_hwoutils == {"_gaussian.py", "_set.py", "testing.py"}
 
 
 def test_source_stays_inside_the_line_budget():

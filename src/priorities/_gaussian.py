@@ -25,6 +25,7 @@ Second derivatives are wrong, without a warning, in these places:
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils import linalg
 from jax import Array
 from jax.lax import stop_gradient
 from jax.scipy.linalg import solve_triangular
@@ -70,7 +71,7 @@ def _flat_directions(columns):
     """
     n_rows, size = columns.shape
     square = jnp.pad(stop_gradient(columns), ((0, max(size - n_rows, 0)), (0, 0)))
-    _, values, vectors = jnp.linalg.svd(square, full_matrices=False)
+    _, values, vectors = linalg.svd(square, full_matrices=False)
     floor = _floor(square)
     flat = values <= floor
     resolved = jnp.min(jnp.where(flat, jnp.inf, values), initial=jnp.inf)
