@@ -118,7 +118,7 @@ def in_batches(function, x, size):
     return jnp.moveaxis(results, 0, -1)
 
 
-def volume_error(root, shared, turn):
+def volume_error(roots, shared, turn):
     """Return twice an estimate of what unknowns of many pixels add to ``error``.
 
     The links that a chain leaves out do not change the log volume to first order, as
@@ -128,21 +128,26 @@ def volume_error(root, shared, turn):
     average difference, halved, is that first order.
 
     Args:
-        root: The root for the pixels, coupled.
-        shared: Images of the shared unknowns in units of the prior, ``(E, ny, nx, r)``.
+        roots: One root for the pixels of each set of exposures, at least one coupled.
+        shared: For each set, the images of the shared unknowns in units of the prior,
+            ``(E, ny, nx, r)``.
         turn: The matrix ``(r, r)`` that takes these units to those of the posterior.
     """
     key = jax.random.key(1)
     signs = jax.random.rademacher(key, (len(turn), _DRAWS), turn.dtype)
     values = turn @ signs
-    images = shared @ values
     excess = jnp.sum(values**2, axis=0) - len(turn)
-    if isinstance(root, _OffsetRoot):
-        lines, more = root.draw(images)
-        images, excess, root = images + lines, excess + more, root.inner
-    solved = root.solve(images)
-    twice = 2 * images - root.covary(solved)
-    excess = excess + jnp.einsum("eyxn,eyxn->n", solved, twice)
+    for root, columns in zip(roots, shared, strict=True):
+        images = columns @ values
+        if isinstance(root, _OffsetRoot):
+            lines, more = root.draw(images)
+            images, excess, root = images + lines, excess + more, root.inner
+        if isinstance(root, _PixelRoot):  # exact: the covariance gives the images back
+            twice, solved = images, root.solve(images)
+        else:
+            solved = root.solve(images)
+            twice = 2 * images - root.covary(solved)
+        excess = excess + jnp.einsum("eyxn,eyxn->n", solved, twice)
     return jnp.sqrt(jnp.mean(excess**2))
 
 

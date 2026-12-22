@@ -11,9 +11,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.status import NONFINITE, is_left_out, is_unknown
+from scipy.stats import multivariate_normal
 from test_gaussian import exact, solve
 
-from priorities import INVALID_VARIANCE, Gaussian, GridNoise, SetLaw
+from priorities import INVALID_VARIANCE, Gaussian, GridNoise, GroupedLaw, SetLaw
 from priorities.testing import check_law, check_shifts
 
 pytestmark = pytest.mark.float64_only(reason="set laws are 64-bit by contract")
@@ -574,3 +575,118 @@ def test_shapes_are_checked():
         law.given(case["data"][0], 0)
     with pytest.raises(ValueError, match="expected images"):
         law.given(case["data"], 0).solve(jnp.asarray(case["data"]))
+
+
+def _two_groups():
+    """Two cases that read the same four unknowns, one with lost pixels."""
+    first, second = CASES["plain"], dict(CASES["bad pixels"])
+    second["belief"], second["root"] = first["belief"], first["root"]
+    laws = [build(first), build(second)]
+    return (first, second), GroupedLaw(laws, laws[0].belief)
+
+
+def test_groups_share_their_unknowns_and_nothing_else():
+    """Density, belief and solves equal those of one matrix of both groups.
+
+    The groups are linked by the unknowns alone. Fails if a link is lost, if an image
+    or the noise is shared between groups, if a solve of one group misses what the
+    data of the other say, or if the order of the groups matters.
+    """
+    cases, law = _two_groups()
+    parts = [dense(case) for case in cases]
+    prior = parts[0][3].astype(float)
+    cross = np.hstack([part[2].astype(float) for part in parts])
+    a, b = (part[2].astype(float) for part in parts)
+    between = a.T @ np.linalg.solve(prior, b)
+    covariance = np.block(
+        [
+            [parts[0][1].astype(float), between],
+            [between.T, parts[1][1].astype(float)],
+        ]
+    )
+    center = np.concatenate([part[0].astype(float) for part in parts])
+    good = np.concatenate([is_data(case).ravel() for case in cases])
+    miss = np.concatenate([np.nan_to_num(c["data"]).ravel() for c in cases]) - center
+    images = np.concatenate([IMAGES.reshape(-1, 2)] * 2)
+    inner = covariance[np.ix_(good, good)]
+    solved = np.zeros_like(images)
+    solved[good] = np.linalg.solve(inner, images[good])
+    gain = np.linalg.solve(inner, cross[:, good].T).T
+    mean = cases[0]["belief"] + gain @ miss[good]
+    wanted = multivariate_normal(center[good], inner).logpdf(miss[good] + center[good])
+
+    def score(law):
+        data = tuple(case["data"] for case in cases)
+        scored = law.given(data, tuple(case["status"] for case in cases))
+        stacks = tuple(
+            jnp.where(is_unknown(case["status"])[..., None], jnp.nan, IMAGES)
+            for case in cases
+        )
+        return scored.log_prob, scored.belief, scored.solve(stacks)
+
+    other = GroupedLaw(law.groups[::-1], law.belief)
+    mapped = eqx.filter_jit(eqx.filter_vmap(lambda _: score(law)))(jnp.arange(2))
+    for way, result in (
+        ("plain", score(law)),
+        ("compiled", eqx.filter_jit(score)(law)),
+        ("mapped", jax.tree.map(lambda x: x[1], mapped)),
+    ):
+        log_prob, belief, found = result
+        assert log_prob == pytest.approx(wanted, rel=1e-10), way
+        assert_belief(belief, mean, prior - gain @ cross[:, good].T, way)
+        found = np.concatenate([each.reshape(-1, 2) for each in found])
+        np.testing.assert_allclose(found, solved, 0, 1e-10, err_msg=way)
+    data = tuple(case["data"] for case in cases[::-1])
+    status = tuple(case["status"] for case in cases[::-1])
+    assert other.given(data, status).log_prob == pytest.approx(wanted, rel=1e-10)
+    np.testing.assert_allclose(
+        np.concatenate([c.ravel() for c in law.center])[good], center[good]
+    )
+    np.testing.assert_allclose(
+        np.concatenate([v.ravel() for v in law.variance])[good],
+        covariance.diagonal()[good],
+    )
+
+
+def test_groups_draw_their_shared_unknowns_once():
+    """Fails if each group of a draw gets unknowns of its own.
+
+    The covariance between the pixels of two groups is that of the shared unknowns,
+    which 20,000 draws give to about 0.7 percent of the widths.
+    """
+    cases, law = _two_groups()
+    law = GroupedLaw([law.groups[0], law.groups[0]], law.belief)
+    keys = jax.random.split(jax.random.key(0), 20_000)
+    first, second = (
+        np.asarray(x).reshape(len(keys), -1) for x in jax.vmap(law.sample)(keys)
+    )
+    part = dense(cases[0])
+    cross = part[2].astype(float)
+    between = cross.T @ np.linalg.solve(part[3].astype(float), cross)
+    width = np.sqrt(part[1].astype(float).diagonal())
+    found = (first - first.mean(0)).T @ (second - second.mean(0)) / len(keys)
+    np.testing.assert_allclose(
+        found / np.outer(width, width),
+        between / np.outer(width, width),
+        atol=6 / len(keys) ** 0.5,
+    )
+
+
+def test_groups_that_do_not_belong_together_are_refused():
+    """Fails if a group reads other unknowns, or one stack stands for two."""
+    cases, law = _two_groups()
+    with pytest.raises(ValueError, match="at least one group"):
+        GroupedLaw([], law.belief)
+    with pytest.raises(ValueError, match="name the unknowns"):
+        GroupedLaw(law.groups, Gaussian(("a",), [0.0], [[1.0]]))
+    with pytest.raises(ValueError, match="data have shapes"):
+        law.given((cases[0]["data"],), 0)
+    scored = law.given(tuple(case["data"] for case in cases), 0)
+    with pytest.raises(ValueError):
+        scored.solve((IMAGES,))
+    # One failed group refuses the whole score.
+    broken = tuple(case["data"].copy() for case in cases)
+    broken[0][0, 0, 0] = np.nan
+    refused = law.given(broken, 0)
+    assert np.isnan(refused.log_prob)
+    assert refused.status & NONFINITE

@@ -37,7 +37,7 @@ RECORDS = {
     "MultivariateNormal",
     "Mixture",
 }
-LAWS = {"AbstractLaw", "AbstractDistribution", "Gaussian", "SetLaw"}
+LAWS = {"AbstractLaw", "AbstractDistribution", "Gaussian", "GroupedLaw", "SetLaw"}
 # What a law is built from or returns.
 PARTS = {"Factor", "GridNoise", "Path", "Process", "ReadOffsets", "Scored"}
 STATUS = {"INACCURATE", "INVALID_VARIANCE"}

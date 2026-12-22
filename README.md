@@ -199,6 +199,10 @@ A model that does not predict a recorded pixel is refused: the log density is ne
 infinity, and `scored.status` keeps the reason. To score fewer pixels, mark them unknown
 in the status of the data, once and for every trial. The noise variance must be positive.
 
+`GroupedLaw` scores several `SetLaw` over one belief: two cameras, or two stars in turn.
+Each group keeps its own grid, noise and unknown per pixel, and the groups share the
+unknowns of the belief alone.
+
 Start the next law from `scored.belief` to add more exposures: two calls equal one. The
 unknown of each pixel ends with the call, so exposures that share an `image` go in one
 law.

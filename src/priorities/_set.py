@@ -12,7 +12,10 @@ error.
 """
 
 import math
-from operator import index
+from dataclasses import replace
+from functools import reduce
+from itertools import accumulate
+from operator import add, index
 
 import equinox as eqx
 import jax
@@ -365,23 +368,6 @@ class SetLaw(AbstractLaw):
             noise = eqx.tree_at(lambda noise: noise.offsets.weights, noise, weights)
         return noise, image
 
-    def _check(self, solve, used, miss):
-        """Compare the finished inverse with the covariance, which is cheap to apply.
-
-        Returns:
-            What to add to the log density for the links that are left out of the solve
-            for the misfit, and an estimate of the error that remains.
-        """
-        shared = self._respond(self.belief.root)
-        shared = jnp.where(used[..., None], shared, 0.0)
-        miss = jnp.where(used, miss, 0.0)[..., None]
-        solved = solve(miss)
-        along = jnp.einsum("eyxr,eyxn->rn", shared, solved)
-        rest = miss - solve.pixels.covary(solved) - shared @ along
-        left = 0.5 * jnp.abs(jnp.sum(rest * solve(rest)))
-        error = solve.pixels.error + volume_error(solve.pixels, shared, solve.turn)
-        return -0.5 * jnp.sum(solved * rest), left + error
-
     @property
     def center(self) -> Array:
         """Mean of the data over the belief, shape ``(E, ny, nx)``."""
@@ -483,76 +469,199 @@ class SetLaw(AbstractLaw):
         if jnp.shape(data) != shape:
             raise ValueError(f"data have shape {jnp.shape(data)}, and the law {shape}")
         words = jnp.broadcast_to(_as_words(status), shape)
+        return _score((self,), (data,), (words,), single=True)
+
+    def _whiten(self, data, words, read):
+        """Return what these exposures say about the unknowns, for ``_score``.
+
+        Args:
+            data: Recorded data, shape ``(E, ny, nx)``.
+            words: Their status words, same shape.
+            read: Positions in the belief of the unknowns that the columns refer to.
+
+        Returns:
+            The root of the pixels, the whitened response, the whitened misfit at a
+            belief of zero, the pixels used, the reasons and whether data are broken.
+        """
         recorded = ~is_unknown(words)
         good = recorded & self._predicted
         invalid = good & self.noise._is_invalid()
         used = good & ~invalid
         noise, image = self._reaching(used)
         pixels = pixel_root(noise, image, used)
-
-        # What nothing reads would whiten to columns of zeros.
-        read = sorted({at for row in self.reads for at in row})
-        count = len(read)
         units = jnp.eye(len(self.belief.names), dtype=self.mean.dtype)
-        changes = self._respond(units[:, jnp.array(read, dtype=jnp.int32)])
-        coupled = noise.kernel is not None
+        changes = self._respond(units[:, read])
         whiten = pixels.whiten
+        coupled = noise.kernel is not None
         rows = in_batches(whiten, changes, used.size) if coupled else whiten(changes)
-        size = math.prod(rows.shape[:3])
-        factor = Factor(
-            [self.belief.names[at] for at in read],
-            jnp.zeros(count, self.mean.dtype),
-            rows.reshape(size, count),
-            whiten((data - self.mean)[..., None]).ravel(),
-            pixels.constant,
-        )
-        belief, log_prob, learned = self.belief._condition(factor)
-        columns = learned[:size].reshape(*rows.shape[:3], -1)
-        solve = _Solve(pixels, columns, learned[size:], coupled)
-        error = jnp.zeros_like(log_prob)
-        inaccurate = 0
-        if coupled:
-            miss = data - self.center
-            change, error = jax.lax.stop_gradient(self._check(solve, used, miss))
-            log_prob = log_prob + change
-            inaccurate = jnp.where(error > _MAX_ERROR, INACCURATE, 0)
-
+        miss = whiten((data - self.mean)[..., None]).ravel()
         reasons = jnp.where(recorded, words | self.status, 0)
         reasons = reasons | jnp.where(invalid, INVALID_VARIANCE, 0)
-        reason = jnp.bitwise_or.reduce(reasons, axis=None) | inaccurate
-        broken = jnp.any(recorded & ~jnp.isfinite(data)) | ~jnp.isfinite(log_prob)
-        log_prob = jnp.where(is_unknown(reason), -jnp.inf, log_prob)
-        return Scored(
-            jnp.where(broken, jnp.nan, log_prob),
-            reason | jnp.where(broken, NONFINITE, 0),
-            belief,
-            error,
-            solve,
+        reason = jnp.bitwise_or.reduce(reasons, axis=None)
+        broken = jnp.any(recorded & ~jnp.isfinite(data))
+        return pixels, rows, miss, used, reason, broken
+
+
+def _score(laws, data, words, *, single) -> "Scored":
+    """Score one set of data for each law, over the one belief that they all have.
+
+    Given the unknowns of the belief the sets are independent, so their whitened rows
+    are stacked into one factor, and one conditioning serves them all.
+    """
+    belief = laws[0].belief
+    # What nothing reads would whiten to columns of zeros.
+    read = sorted({at for law in laws for row in law.reads for at in row})
+    at = jnp.array(read, dtype=jnp.int32)
+    parts = [law._whiten(d, w, at) for law, d, w in zip(laws, data, words, strict=True)]
+    pixels, rows, misses, used, reasons, broken = zip(*parts, strict=True)
+    sizes = [math.prod(each.shape[:3]) for each in rows]
+    flat = [r.reshape(size, len(read)) for r, size in zip(rows, sizes, strict=True)]
+    factor = Factor(
+        [belief.names[i] for i in read],
+        jnp.zeros(len(read), laws[0].mean.dtype),
+        jnp.concatenate(flat),
+        jnp.concatenate(misses),
+        reduce(add, [root.constant for root in pixels]),
+    )
+    after, log_prob, learned = belief._condition(factor)
+    *columns, turn = jnp.split(learned, _ends(sizes))
+    columns = tuple(
+        column.reshape(*each.shape[:3], -1)
+        for column, each in zip(columns, rows, strict=True)
+    )
+    coupled = tuple(law.noise.kernel is not None for law in laws)
+    solve = _Solve(pixels, columns, turn, coupled, single)
+    error = jnp.zeros_like(log_prob)
+    inaccurate = 0
+    if any(coupled):
+        miss = [d - law.center for law, d in zip(laws, data, strict=True)]
+        change, error = jax.lax.stop_gradient(_check(laws, solve, used, miss))
+        log_prob = log_prob + change
+        inaccurate = jnp.where(error > _MAX_ERROR, INACCURATE, 0)
+
+    reason = reduce(jnp.bitwise_or, reasons) | inaccurate
+    broken = reduce(jnp.logical_or, broken) | ~jnp.isfinite(log_prob)
+    log_prob = jnp.where(is_unknown(reason), -jnp.inf, log_prob)
+    return Scored(
+        jnp.where(broken, jnp.nan, log_prob),
+        reason | jnp.where(broken, NONFINITE, 0),
+        after,
+        error,
+        solve,
+    )
+
+
+def _check(laws, solve, used, miss):
+    """Compare the finished inverse with the covariance, which is cheap to apply.
+
+    A set without coupling is solved exactly, and leaves nothing behind.
+
+    Returns:
+        What to add to the log density for the links that are left out of the solve
+        for the misfit, and an estimate of the error that remains.
+    """
+    root = laws[0].belief.root
+    shared = [
+        jnp.where(good[..., None], law._respond(root), 0.0)
+        for law, good in zip(laws, used, strict=True)
+    ]
+    miss = [
+        jnp.where(good, each, 0.0)[..., None]
+        for each, good in zip(miss, used, strict=True)
+    ]
+    solved = solve._apply(miss)
+    along = _dot(shared, solved)
+    rest = [
+        each - pixels.covary(x) - columns @ along if coupled else jnp.zeros_like(each)
+        for each, pixels, x, columns, coupled in zip(
+            miss, solve.pixels, solved, shared, solve.coupled, strict=True
         )
+    ]
+    again = solve._apply(rest)
+    left = 0.5 * jnp.abs(reduce(add, map(jnp.vdot, rest, again)))
+    error = reduce(add, [pixels.error for pixels in solve.pixels])
+    error = error + volume_error(solve.pixels, shared, solve.turn)
+    return -0.5 * reduce(add, map(jnp.vdot, solved, rest)), left + error
+
+
+def _ends(sizes) -> list[int]:
+    """Return where each of several blocks of these sizes ends."""
+    return list(accumulate(sizes))
+
+
+def _dot(columns, images):
+    """Return the products ``(r, n)`` of columns and images, over all sets."""
+    pairs = zip(columns, images, strict=True)
+    return reduce(add, [jnp.einsum("eyxr,eyxn->rn", a, b) for a, b in pairs])
 
 
 class _Solve(eqx.Module):
     """The inverse covariance of the data, unknowns integrated out."""
 
-    pixels: eqx.Module
+    pixels: tuple  # a root for each set of exposures
     # Orthonormal columns: the whitened response to the root of the belief, one whitened
-    # image per column, and below it the matrix (r, r) that turns the prior root into
-    # that root.
-    learned: Array
+    # image per column for each set, and below them the matrix (r, r) that turns the
+    # prior root into that root.
+    learned: tuple
     turn: Array
-    coupled: bool = eqx.field(static=True)
+    coupled: tuple[bool, ...] = eqx.field(static=True)
+    single: bool = eqx.field(static=True)  # one set, whose images are not in a tuple
 
-    def __call__(self, x):
+    def _apply(self, images):
+        """Apply the inverse to one stack of images for each set."""
         # What the columns span is taken out of the images, with zeros below them. Once
         # is enough in exact numbers. An image close to a well measured response leaves
         # mostly rounding, and the second time removes the part of it that matters.
-        white = self.pixels.whiten(x)
-        along = jnp.einsum("eyxr,eyxn->rn", self.learned, white)
-        white = white - jnp.einsum("eyxr,rn->eyxn", self.learned, along)
+        white = [p.whiten(x) for p, x in zip(self.pixels, images, strict=True)]
+        along = _dot(self.learned, white)
+        white = self._without(white, along)
         below = -self.turn @ along
-        along = jnp.einsum("eyxr,eyxn->rn", self.learned, white) + self.turn.T @ below
-        white = white - jnp.einsum("eyxr,rn->eyxn", self.learned, along)
-        return self.pixels.whiten_transposed(white)
+        white = self._without(white, _dot(self.learned, white) + self.turn.T @ below)
+        pairs = zip(self.pixels, white, strict=True)
+        return tuple(p.whiten_transposed(x) for p, x in pairs)
+
+    def _without(self, white, along):
+        return [
+            x - jnp.einsum("eyxr,rn->eyxn", columns, along)
+            for x, columns in zip(white, self.learned, strict=True)
+        ]
+
+    def _one(self, x):
+        return self._apply((x,))[0]
+
+    def _flat(self, x):
+        """Apply the inverse to the pixels of all sets in one row, ``(pixels, n)``."""
+        shapes = [p.good.shape for p in self.pixels]
+        parts = jnp.split(x, _ends(map(math.prod, shapes))[:-1])
+        images = [
+            part.reshape(*shape, x.shape[-1])
+            for part, shape in zip(parts, shapes, strict=True)
+        ]
+        return jnp.concatenate(
+            [y.reshape(-1, x.shape[-1]) for y in self._apply(images)]
+        )
+
+    def __call__(self, x):
+        images = (x,) if self.single else tuple(x)
+        shapes = [p.good.shape for p in self.pixels]
+        if [jnp.shape(each)[:-1] for each in images] != shapes:
+            got = [jnp.shape(each) for each in images]
+            raise ValueError(f"expected images of shapes {shapes} + (n,), got {got}")
+        # Pixels that are coupled need many passes over every image.
+        if not any(self.coupled):
+            return self._one(x) if self.single else self._apply(images)
+        size = sum(map(math.prod, shapes))
+        if self.single:
+            return in_batches(self._one, x, size)
+        n = images[0].shape[-1]
+        flat = jnp.concatenate([each.reshape(-1, n) for each in images])
+        parts = jnp.split(
+            in_batches(self._flat, flat, size),
+            _ends(map(math.prod, shapes))[:-1],
+        )
+        return tuple(
+            part.reshape(*shape, n) for part, shape in zip(parts, shapes, strict=True)
+        )
 
 
 class Scored(eqx.Module):
@@ -581,7 +690,7 @@ class Scored(eqx.Module):
     error: Array
     _solve: _Solve
 
-    def solve(self, x: Array) -> Array:
+    def solve(self, x):
         """Apply the inverse covariance of the data, unknowns integrated out.
 
         The factorization is already done. Each image costs four passes over the
@@ -590,15 +699,113 @@ class Scored(eqx.Module):
 
         Args:
             x: Images of shape ``(E, ny, nx, n)``. Pixels that are not data are not
-                read.
+                read. A score of a ``GroupedLaw`` takes one such stack for each group,
+                all with the same ``n``.
 
         Returns:
-            Images of the same shape, zero at pixels that are not data.
+            Images of the same shapes, zero at pixels that are not data.
         """
-        shape = self._solve.pixels.good.shape
-        if x.ndim != 4 or x.shape[:3] != shape:
-            raise ValueError(f"expected images of shape {shape} + (n,), got {x.shape}")
-        # Pixels that are coupled need many passes over every image.
-        if not self._solve.coupled:
-            return self._solve(x)
-        return in_batches(self._solve, x, math.prod(shape))
+        return self._solve(x)
+
+
+class GroupedLaw(AbstractLaw):
+    """The law of sets of exposures that share some unknowns and nothing else.
+
+    Each group is a ``SetLaw`` on its own grid, with its own noise and its own unknown
+    per pixel. Given the unknowns of one belief the groups are independent. So their
+    data are one larger data set, and what ``SetLaw`` says about a score holds here
+    too, the cross terms of ``solve`` included. Data are a tuple with one array
+    ``(E, ny, nx)`` for each group, and so are draws, ``center`` and ``variance``.
+
+    Attributes:
+        groups: The law of each group. Its unknowns have the names of ``belief``, and
+            its own belief is not read.
+        belief: What is believed about the unknowns of all groups.
+    """
+
+    groups: tuple[SetLaw, ...] = eqx.field(converter=tuple)
+    belief: Gaussian
+
+    def __check_init__(self):
+        if not self.groups:
+            raise ValueError("a grouped law needs at least one group")
+        for law in self.groups:
+            if law.belief.names != self.belief.names:
+                raise ValueError(
+                    f"every group has to name the unknowns {self.belief.names}, got "
+                    f"{law.belief.names}"
+                )
+
+    def _laws(self):
+        return tuple(replace(law, belief=self.belief) for law in self.groups)
+
+    @property
+    def mean(self) -> tuple[Array, ...]:
+        """Expected data of each group where all unknowns are zero."""
+        return tuple(law.mean for law in self.groups)
+
+    @property
+    def status(self) -> tuple[Array, ...]:
+        """Status words of the prediction of each group."""
+        return tuple(law.status for law in self.groups)
+
+    @property
+    def center(self) -> tuple[Array, ...]:
+        """Mean of the data of each group over the belief."""
+        return tuple(law.center for law in self._laws())
+
+    @property
+    def variance(self) -> tuple[Array, ...]:
+        """Variance of each pixel of each group, unknowns included."""
+        return tuple(law.variance for law in self._laws())
+
+    def sample(self, key: Array) -> tuple[Array, ...]:
+        """Draw the data of all groups, with the shared unknowns drawn once.
+
+        Args:
+            key: PRNG key.
+
+        Returns:
+            One array of data for each group.
+        """
+        shared, rest = jax.random.split(key)
+        drawn = self.belief.sample(shared)
+        empty = jnp.zeros((drawn.size, 0), drawn.dtype)
+        known = Gaussian(self.belief.names, drawn, empty)
+        return tuple(
+            replace(law, belief=known).sample(jax.random.fold_in(rest, i))
+            for i, law in enumerate(self.groups)
+        )
+
+    def log_prob(self, value) -> Array:
+        """Return the log density of data of each group, all of them good.
+
+        Args:
+            value: One array for each group.
+        """
+        return self.given(value, 0).log_prob
+
+    def given(self, data, status) -> Scored:
+        """Score the data of all groups, and learn about the unknowns from them.
+
+        See :meth:`SetLaw.given`. A score that one group refuses is refused.
+
+        Args:
+            data: One array ``(E, ny, nx)`` for each group.
+            status: One array of status words for each group, or one value for all.
+
+        Returns:
+            The score, whose ``solve`` takes and returns one stack for each group.
+        """
+        data = tuple(data)
+        shapes = [law.mean.shape for law in self.groups]
+        if [jnp.shape(each) for each in data] != shapes:
+            got = [jnp.shape(each) for each in data]
+            raise ValueError(f"data have shapes {got}, and the groups {shapes}")
+        if not isinstance(status, tuple | list):
+            status = (status,) * len(data)
+        words = [
+            jnp.broadcast_to(_as_words(each), shape)
+            for each, shape in zip(status, shapes, strict=True)
+        ]
+        return _score(self._laws(), data, words, single=False)

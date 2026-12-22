@@ -20,6 +20,7 @@ from priorities import (
     INVALID_VARIANCE,
     Gaussian,
     GridNoise,
+    GroupedLaw,
     ReadOffsets,
     SetLaw,
 )
@@ -421,3 +422,55 @@ def test_shapes_are_checked():
             build(case | fault)
     with pytest.raises(ValueError, match="before has shape"):
         build(make((2, 5, 6)), "offsets")
+
+
+@pytest.mark.medium(reason="one program of a coupled and an uncoupled group")
+def test_a_coupled_and_an_uncoupled_group():
+    """Fails if the coupling of one group reaches another, or a link between them.
+
+    On frames of 4 by 4 pixels the coupled group leaves out nothing, so the score is
+    that of one matrix of both.
+    """
+    terms = "kernel offsets image unknowns", "image unknowns"
+    cases = make((3, 4, 4)), make((2, 3, 5), margin=0, seed=1)
+    cases[1]["belief"], cases[1]["root"] = cases[0]["belief"], cases[0]["root"]
+    parts = [dense(case, term) for case, term in zip(cases, terms, strict=True)]
+    prior = cases[0]["root"] @ cases[0]["root"].T
+    between = parts[0][2].T @ np.linalg.solve(prior, parts[1][2])
+    covariance = np.block([[parts[0][1], between], [between.T, parts[1][1]]])
+    good = np.concatenate([case["status"].ravel() == 0 for case in cases])
+    center = np.concatenate([part[0] for part in parts])
+    miss = (np.concatenate([case["data"].ravel() for case in cases]) - center)[good]
+    cross = np.hstack([part[2] for part in parts])[:, good]
+    inner = covariance[np.ix_(good, good)]
+    gain = np.linalg.solve(inner, cross.T).T
+    wanted = -0.5 * (
+        miss @ np.linalg.solve(inner, miss)
+        + np.linalg.slogdet(inner)[1]
+        + good.sum() * np.log(2 * np.pi)
+    )
+
+    @eqx.filter_jit
+    def score(cases):
+        laws = [build(case, term) for case, term in zip(cases, terms, strict=True)]
+        law = GroupedLaw(laws, laws[0].belief)
+        data = tuple(case["data"] for case in cases)
+        scored = law.given(data, tuple(case["status"] for case in cases))
+        solved = scored.solve(tuple(case["data"][..., None] for case in cases))
+        return scored.log_prob, scored.belief, solved, scored.error
+
+    log_prob, belief, solved, error = score(cases)
+    tol = 1e-8
+    np.testing.assert_allclose(log_prob, wanted, atol=tol + error, rtol=0)
+    width = np.sqrt(np.diag(prior - gain @ cross.T))
+    mean = cases[0]["belief"] + gain @ miss
+    np.testing.assert_allclose((belief.mean - mean) / width, 0, atol=tol)
+    np.testing.assert_allclose(
+        belief.root @ belief.root.T / np.outer(width, width),
+        (prior - gain @ cross.T) / np.outer(width, width),
+        atol=tol,
+    )
+    data = np.concatenate([case["data"].ravel() for case in cases])
+    due = np.linalg.solve(inner, data[good])
+    found = np.concatenate([np.ravel(x) for x in solved])[good]
+    np.testing.assert_allclose(found, due, atol=tol * np.abs(due).max())
