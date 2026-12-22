@@ -325,8 +325,14 @@ assert scored.error < 1e-6
 - **The law does not spread a status.** Where the charge of a pixel is unknown, the mean
   of its neighbors is too. Whoever computes the mean marks them.
 - **With a kernel the density is not exact.** It leaves out links between pixels that are
-  more than three times the reach of the kernel apart. `scored.error` estimates what
-  that does to the log density, and a score that may be off by more than 0.01 is refused with
-  `INACCURATE`. That takes a coupling of about five percent to each neighbor.
+  more than three times the reach of the kernel apart. `scored.error` is twice an estimate
+  of what that does to the log density: about 3e-7 for 8 exposures of 110 by 110 pixels
+  that couple by half a percent, and 6e-5 at 2 percent. Above 0.01 the score is refused
+  with `INACCURATE`, which takes 5 to 8 percent.
+- **`solve`, the belief and derivatives have their own error,** which `scored.error` does
+  not state: about `20 * k**4` of their size for a share `k` in each neighbor.
+- **An offset about which nothing is known** gets a width of 30 times the noise of a pixel.
+  With a kernel, one that is hundreds of times wider makes the score a small difference of
+  large numbers, and it is refused.
 - **Offsets cost memory.** All offsets of the exposures that share an image go into one
   matrix, `E * I * (ny + nx + 1)` numbers a side for `I` integrations.
