@@ -91,13 +91,16 @@ def test_source_stays_inside_the_line_budget():
 
 
 def test_public_surface_is_laws_records_and_three_functions():
-    """The exports are the laws, a likelihood, ten records and three free functions.
+    """The exports include the laws, likelihood, process and its paths.
 
     Fails if a record, a transform object or a function over per-distribution
     mathematics is added without a decision.
     """
-    assert set(pr.__all__) == LAWS | RECORDS | FUNCTIONS | {"Factor", "__version__"}
-    assert inspect.isclass(pr.Factor) and not issubclass(pr.Factor, pr.AbstractLaw)
+    other = {"Factor", "Process", "Path"}
+    assert set(pr.__all__) == LAWS | RECORDS | FUNCTIONS | other | {"__version__"}
+    for name in other:
+        cls = getattr(pr, name)
+        assert inspect.isclass(cls) and not issubclass(cls, pr.AbstractLaw)
     for name in LAWS:
         assert issubclass(getattr(pr, name), pr.AbstractLaw)
     for name in RECORDS:
