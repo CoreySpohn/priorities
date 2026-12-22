@@ -103,17 +103,22 @@ class ReadOffsets(eqx.Module):
         weights = self.weights[..., None]
         return jnp.sum(weights * (along[:, :, :, None] + across[:, :, None]), axis=1)
 
-    def collect(self, images: Array, rows: Array, columns: Array) -> Array:
+    def collect(
+        self, images: Array, rows: Array | None = None, columns: Array | None = None
+    ) -> Array:
         """Apply the transpose of ``images``, once for each of ``m`` windows.
 
         Args:
             images: Images of shape ``(E, ny, nx, n)``.
-            rows: Weights of the rows in each window, shape ``(m, ny)``.
+            rows: Weights of the rows in each window, shape ``(m, ny)``. Without
+                windows, the whole frame is one.
             columns: Weights of the columns in each window, shape ``(m, nx)``.
 
         Returns:
             Values of shape ``(E, I, ny + nx + 1, n, m)``, in the order of ``images``.
         """
+        if rows is None:
+            rows, columns = (jnp.ones((1, size)) for size in images.shape[1:3])
         weights = 1.0 if self.weights is None else self.weights[..., None]
         split = weights * images[:, None]
         along = jnp.einsum("eiyxn,mx,my->eiynm", split, columns, rows)
@@ -193,19 +198,18 @@ class GridNoise(eqx.Module):
             return self.before + self.after
         return self._read(self.before, self.kernel**2) + self.after
 
-    def covary(self, x, image=None):
-        """Apply the covariance to images ``(E, ny, nx, n)``, without the offsets.
+    def covary(self, x: Array) -> Array:
+        """Apply the covariance of coupled noise, without the offsets.
 
         Args:
-            x: The images.
-            image: Response to the unknown of each pixel, to be included.
+            x: Images ``(E, ny, nx, n)``.
+
+        Returns:
+            Images of the same shape.
         """
         charge = couple_transposed(x, self.kernel, self.before.shape[1:])
-        light = self.before[..., None] * charge
-        if image is not None:
-            single = image[..., None]
-            light = light + single * jnp.sum(single * charge, axis=0)
-        return couple(light, self.kernel, x.shape[1:3]) + self.after[..., None] * x
+        light = couple(self.before[..., None] * charge, self.kernel, x.shape[1:3])
+        return light + self.after[..., None] * x
 
     def _read(self, charge, kernel):
         """Couple charge ``(E, ny, nx)``, and leave the margin out."""
@@ -347,24 +351,21 @@ class SetLaw(AbstractLaw):
             noise = eqx.tree_at(lambda noise: noise.offsets.weights, noise, weights)
         return noise, image
 
-    def _correct(self, noise, image, used, solve, miss):
-        """Compare the solve with the covariance itself, which is cheap to apply.
+    def _check(self, solve, used, miss):
+        """Compare the finished inverse with the covariance, which is cheap to apply.
 
         Returns:
-            What to add to the log density for the links that the root leaves out of
-            the solve, and an estimate of the error that remains.
+            What to add to the log density for the links that are left out of the solve
+            for the misfit, and an estimate of the error that remains.
         """
-        solved = solve(miss)
-        covered = noise.covary(solved, image)
-        if noise.offsets is not None:
-            frame = miss.shape[1:3]
-            whole = [jnp.ones((1, size)) for size in frame]
-            values = noise.offsets.collect(solved, *whole)[..., 0]
-            covered = covered + noise.offsets.images(values, frame)
         shared = self._respond(self.belief.root)
-        covered = covered + shared @ jnp.einsum("eyxr,eyxn->rn", shared, solved)
-        rest = jnp.where(used[..., None], miss - covered, 0.0)
-        return -0.5 * jnp.sum(solved * rest), 0.5 * jnp.abs(jnp.sum(rest * solve(rest)))
+        shared = jnp.where(used[..., None], shared, 0.0)
+        miss = jnp.where(used, miss, 0.0)[..., None]
+        solved = solve(miss)
+        along = jnp.einsum("eyxr,eyxn->rn", shared, solved)
+        rest = miss - solve.pixels.covary(solved) - shared @ along
+        left = 0.5 * jnp.abs(jnp.sum(rest * solve(rest)))
+        return -0.5 * jnp.sum(solved * rest), left + solve.pixels.error
 
     @property
     def center(self) -> Array:
@@ -471,14 +472,17 @@ class SetLaw(AbstractLaw):
         noise, image = self._reaching(used)
         pixels = pixel_root(noise, image, used)
 
-        count = len(self.belief.names)
-        changes = self._respond(jnp.eye(count, dtype=self.mean.dtype))
+        # What nothing reads would whiten to columns of zeros.
+        read = sorted({at for row in self.reads for at in row})
+        count = len(read)
+        units = jnp.eye(len(self.belief.names), dtype=self.mean.dtype)
+        changes = self._respond(units[:, jnp.array(read, dtype=jnp.int32)])
         coupled = noise.kernel is not None
         whiten = pixels.whiten
-        rows = in_batches(whiten, changes) if coupled else whiten(changes)
+        rows = in_batches(whiten, changes, used.size) if coupled else whiten(changes)
         size = math.prod(rows.shape[:3])
         factor = Factor(
-            self.belief.names,
+            [self.belief.names[at] for at in read],
             jnp.zeros(count, self.mean.dtype),
             rows.reshape(size, count),
             whiten((data - self.mean)[..., None]).ravel(),
@@ -490,11 +494,9 @@ class SetLaw(AbstractLaw):
         error = jnp.zeros_like(log_prob)
         inaccurate = 0
         if coupled:
-            miss = jnp.where(used, data - self.center, 0.0)
-            change, error = jax.lax.stop_gradient(
-                self._correct(noise, image, used, solve, miss[..., None])
-            )
-            log_prob, error = log_prob + change, error + pixels.error
+            miss = data - self.center
+            change, error = jax.lax.stop_gradient(self._check(solve, used, miss))
+            log_prob = log_prob + change
             inaccurate = jnp.where(error > _MAX_ERROR, INACCURATE, 0)
 
         reasons = jnp.where(recorded, words | self.status, 0)
@@ -578,4 +580,6 @@ class Scored(eqx.Module):
         if x.ndim != 4 or x.shape[:3] != shape:
             raise ValueError(f"expected images of shape {shape} + (n,), got {x.shape}")
         # Pixels that are coupled need many passes over every image.
-        return in_batches(self._solve, x) if self._solve.coupled else self._solve(x)
+        if not self._solve.coupled:
+            return self._solve(x)
+        return in_batches(self._solve, x, math.prod(shape))

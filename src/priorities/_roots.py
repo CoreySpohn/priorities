@@ -13,17 +13,20 @@ With coupling, an exact root links each pixel to all those of the two rows befor
 every linked exposure. Its size grows as the square of the exposures: gigabytes for 8 of
 110 by 110 pixels. But a link fades with every pixel of distance, by about twice
 the strength of the coupling. ``_Chain`` therefore predicts a pixel from
-those before it that are near, and ``_CoupledRoot`` uses one chain for the pixels and
-one for the unknown image that exposures share. ``_OffsetRoot`` comes last and is exact.
-It has to: an offset links a whole line, and the image could not be a chain after it.
+those before it that are near. ``_CoupledRoot`` uses a chain for the pixels, and
+``_ImageRoot`` a second one for the unknown image that exposures share. ``_OffsetRoot``
+comes last. It adds no chain, so it is as good as the root before it. It has to be last:
+an offset links a whole line, and the image could not be a chain after it.
 """
 
 import math
+from abc import abstractmethod
 from functools import partial
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from equinox import AbstractVar
 from jax import Array
 from jax.lax import stop_gradient
 from jax.scipy.linalg import cho_solve, solve_triangular
@@ -62,7 +65,8 @@ def _linked_root(noise, image, good):
     if noise.kernel is None:
         root, reach = _PixelRoot(noise, image, good), (0, 0)
     else:
-        root = _CoupledRoot(noise, image, good)
+        root = _CoupledRoot(noise, good)
+        root = root if image is None else _ImageRoot(root, image)
         reach = tuple(_LOOK_BACK * (size // 2) for size in noise.kernel.shape)
     if noise.offsets is None:
         return root
@@ -91,14 +95,15 @@ def couple_transposed(images, kernel, grid):
 
 
 @eqx.filter_jit
-def in_batches(function, x):
-    """Apply a linear function to a few of the ``n`` images at a time.
+def in_batches(function, x, size):
+    """Apply a linear function to a few of ``n`` inputs at a time.
 
     Args:
         function: Function from ``(..., n)`` to an array whose last axis is ``n`` too.
-        x: Images ``(..., n)``.
+        x: Inputs ``(..., n)``.
+        size: Numbers that the function handles for each of them.
     """
-    batch = max(_BATCH // math.prod(x.shape[:-1]), 1)
+    batch = max(_BATCH // size, 1)
     if x.shape[-1] <= batch:
         return function(x)
 
@@ -209,99 +214,141 @@ class _PixelRoot(eqx.Module):
         return self.whiten_transposed(self.whiten(x))
 
 
-class _CoupledRoot(eqx.Module):
-    """The root of ``K (diag(before) + A A^T) K^T + diag(after)``, on the good pixels.
+class _AbstractRoot(eqx.Module):
+    """A root that holds links between pixels.
 
-    The first chain whitens each exposure alone. A pixel that is not data stands in it
-    as an independent one of unit variance. The second holds what the data say about
-    the unknown of each pixel, which has a standard normal prior: ``I + G^T G``, with
-    ``G`` the whitened image. A whitened image is then what no value of the unknowns
-    explains, followed by minus the best values.
-
-    The second chain is the weaker one. It fails, and says so, where a pixel is lost in
-    every exposure and the prior of its unknown is far wider than the noise: its
-    neighbors then measure it through the coupling, but only together with themselves.
+    A derivative in what it stores is expensive. So whatever can be computed with
+    ``solve`` is, and ``whiten`` passes each image through the stored weights once.
     """
 
-    good: Array
-    noise: eqx.Module
-    image: Array | None
-    pixels: "_Chain"
-    unknowns: "_Chain | None"
-    constant: Array
-    error: Array
+    good: AbstractVar[Array]
+    constant: AbstractVar[Array]
+    error: AbstractVar[Array]
 
-    def __init__(self, noise, image, good):
-        self.good, self.noise, self.image = good, noise, image
-        reach = tuple(size // 2 for size in noise.kernel.shape)
+    @abstractmethod
+    def whiten(self, x):
+        """Apply ``W`` to images."""
 
-        def covariance(x):
-            return jnp.where(good[..., None], noise.covary(self._keep(x)), x)
+    @abstractmethod
+    def whiten_transposed(self, y):
+        """Apply the transpose of ``W``."""
 
-        self.pixels = _Chain(covariance, good.shape, reach, 2)
-        self.constant = self.pixels.log_volume - jnp.sum(good) * _LOG_SQRT_2PI
-        self.error = self.pixels.misfit
-        self.unknowns = None
-        if image is not None:
+    @abstractmethod
+    def covary(self, x):
+        """Apply the covariance itself to images that are zero where not data."""
 
-            def information(x):
-                return x + self._collect(self._light(x))
-
-            shape = (1, *image.shape[1:])
-            self.unknowns = _Chain(information, shape, reach, _IMAGE_LINKS)
-            self.constant = self.constant + self.unknowns.log_volume
-            self.error = self.error + 0.5 * self.unknowns.misfit**2
-
-    def _keep(self, images):
+    def keep(self, images):
+        """Set what is not data to zero."""
         return jnp.where(self.good[..., None], images, 0.0)
 
-    def _light(self, values):
-        """Whiten the image of unknowns ``(1, ny, nx, n)``."""
-        charge = self.image[..., None] * values
-        images = couple(charge, self.noise.kernel, self.good.shape[1:])
-        return self.pixels.whiten(self._keep(images))
-
-    def _collect(self, white):
-        """Apply the transpose of ``_light``."""
-        images = self._keep(self.pixels.whiten_transposed(white))
-        charge = couple_transposed(images, self.noise.kernel, self.image.shape[1:])
-        return jnp.sum(self.image[..., None] * charge, axis=0, keepdims=True)
-
-    def whiten(self, x):
-        white = self.pixels.whiten(self._keep(x))
-        if self.unknowns is None:
-            return white
-        values = self.unknowns.solve(self._collect(white))
-        rest = white - self._light(values)
-        return _stack(rest, -values)
-
-    def whiten_transposed(self, y):
-        count, n = self.good.size, y.shape[-1]
-        y = _flatten(y)
-        white = y[:count].reshape(*self.good.shape, n)
-        if self.unknowns is not None:
-            values = y[count:].reshape(1, *self.image.shape[1:], n)
-            values = self.unknowns.solve(self._collect(white) + values)
-            white = white - self._light(values)
-        return self._keep(self.pixels.whiten_transposed(white))
-
     def solve(self, x):
-        """Apply the inverse of the covariance on the good pixels.
+        """Apply the inverse of the covariance.
 
-        A derivative needs one more solve and the covariance itself, which is far
-        cheaper than a derivative of every step.
+        Its derivative is that of the exact inverse: one more solve, and the derivative
+        of the covariance itself.
         """
 
-        def covariance(x):
-            seen = self.noise.covary(self._keep(x), self.image)
-            return jnp.where(self.good[..., None], seen, x)
+        def matrix(x):
+            return jnp.where(self.good[..., None], self.covary(self.keep(x)), x)
 
         def solve(_, x):
             return self.whiten_transposed(self.whiten(x))
 
-        return jax.lax.custom_linear_solve(
-            covariance, self._keep(x), solve, symmetric=True
-        )
+        return jax.lax.custom_linear_solve(matrix, self.keep(x), solve, symmetric=True)
+
+
+class _CoupledRoot(_AbstractRoot):
+    """The root of ``K diag(before) K^T + diag(after)``, one exposure at a time.
+
+    A pixel that is not data stands in the chain as an independent one of unit variance.
+    """
+
+    good: Array
+    noise: eqx.Module
+    chain: "_Chain"
+    constant: Array
+    error: Array
+
+    def __init__(self, noise, good):
+        self.good, self.noise = good, noise
+
+        def matrix(x):
+            return jnp.where(good[..., None], noise.covary(self.keep(x)), x)
+
+        reach = tuple(size // 2 for size in noise.kernel.shape)
+        self.chain = _Chain(matrix, good.shape, reach, 2, solves=False)
+        self.constant = -self.chain.volume - jnp.sum(good) * _LOG_SQRT_2PI
+        self.error = self.chain.misfit
+
+    def covary(self, x):
+        return self.keep(self.noise.covary(x))
+
+    def whiten(self, x):
+        return self.chain.whiten(self.keep(x))
+
+    def whiten_transposed(self, y):
+        images = y.reshape(*self.good.shape, y.shape[-1])
+        return self.keep(self.chain.whiten_transposed(images))
+
+
+class _ImageRoot(_AbstractRoot):
+    """A coupled root after the unknown of each pixel is integrated out.
+
+    The unknowns have standard normal priors, and what the data say about them is
+    ``I + G^T G``, with ``G`` their whitened images. A whitened image is what no value
+    of them explains, followed by minus the best values.
+
+    This chain is the weaker one. It fails, and says so, where a pixel is lost in
+    every exposure and the prior of its unknown is far wider than the noise: its
+    neighbors then measure it through the coupling, but only together with themselves.
+    """
+
+    inner: _CoupledRoot
+    image: Array
+    chain: "_Chain"
+    constant: Array
+    error: Array
+
+    def __init__(self, inner, image):
+        self.inner, self.image = inner, image
+
+        def matrix(x):
+            return x + self._light_transposed(inner.solve(self._light(x)))
+
+        reach = tuple(size // 2 for size in inner.noise.kernel.shape)
+        shape = (1, *image.shape[1:])
+        self.chain = _Chain(matrix, shape, reach, _IMAGE_LINKS, solves=True)
+        self.constant = inner.constant - self.chain.volume
+        self.error = inner.error + 0.5 * self.chain.misfit**2
+
+    @property
+    def good(self):
+        return self.inner.good
+
+    def _light(self, values):
+        """Return the images of unknowns ``(1, ny, nx, n)``."""
+        charge = self.image[..., None] * values
+        return self.keep(couple(charge, self.inner.noise.kernel, self.good.shape[1:]))
+
+    def _light_transposed(self, images):
+        kernel, grid = self.inner.noise.kernel, self.image.shape[1:]
+        charge = self.image[..., None] * couple_transposed(images, kernel, grid)
+        return jnp.sum(charge, axis=0, keepdims=True)
+
+    def covary(self, x):
+        return self.inner.covary(x) + self._light(self._light_transposed(x))
+
+    def whiten(self, x):
+        values = self.chain.solve(self._light_transposed(self.inner.solve(x)))
+        rest = self.inner.whiten(self.keep(x) - self._light(values))
+        return _stack(rest, -values)
+
+    def whiten_transposed(self, y):
+        count, n = self.good.size, y.shape[-1]
+        images = self.inner.whiten_transposed(y[:, :count])
+        values = y[:, count:].reshape(1, *self.image.shape[1:], n)
+        values = self.chain.solve(self._light_transposed(images) + values)
+        return images - self.inner.solve(self._light(values))
 
 
 class _Chain(eqx.Module):
@@ -315,25 +362,26 @@ class _Chain(eqx.Module):
     ``b`` grids that it does not link. It must link pixels only up to ``links`` times
     ``reach`` apart.
 
-    The root turns the matrix into ``I + D``, where ``D`` is small and has no diagonal.
-    ``misfit`` estimates the length of ``D``, the root of the sum of its squares. The
-    log volume alone is off by about a quarter of its square. A law that also holds
-    offsets adds up links along whole lines, and may be off by a tenth of ``misfit``.
+    ``volume`` is half the log determinant of the matrix. The root turns the matrix into
+    ``I + D``, where ``D`` is small and has no diagonal, so the volume is off by a
+    quarter of the sum of the squares of ``D``. ``misfit`` estimates the root of that
+    sum.
     """
 
     weights: Array  # (number of lags looked back, b, ny, nx)
-    entries: Array  # (number of linked lags, b, ny, nx), the matrix itself
-    log_volume: Array
+    entries: Array | None  # (number of linked lags, b, ny, nx), for ``solve`` only
+    volume: Array
     misfit: Array
     reach: tuple[int, int] = eqx.field(static=True)
     links: int = eqx.field(static=True)
 
-    def __init__(self, matrix, shape, reach, links):
+    def __init__(self, matrix, shape, reach, links, *, solves):
         self.reach, self.links = reach, links
-        self.entries = _read_entries(matrix, shape, self._linked)
-        self.weights = _predict(self.entries, self._linked, self._before)
-        self.log_volume = jnp.sum(jnp.log(self.weights[-1]))
-        weights, entries = stop_gradient((self.weights, self.entries))
+        entries = _read_entries(matrix, shape, self._linked)
+        self.entries = entries if solves else None
+        self.weights = _predict(entries, self._linked, self._before)
+        self.volume = -jnp.sum(jnp.log(self.weights[-1]))
+        weights, entries = stop_gradient((self.weights, entries))
         signs = jax.random.rademacher(jax.random.key(0), (*shape, 1), weights.dtype)
         frame = shape[1:]
         x = _spread_near(weights, signs, self._before)
@@ -453,16 +501,16 @@ def _predict(entries, linked, before):
     return jnp.transpose(weights, (3, 1, 0, 2))
 
 
-class _OffsetRoot(eqx.Module):
-    """A root after the offsets of rows and columns are integrated out, exactly.
+class _OffsetRoot(_AbstractRoot):
+    """A root after the offsets of rows and columns are integrated out.
 
-    The offsets have standard normal priors, and what the data say about them is
-    ``I + G^T G``, with ``G`` their whitened images. That matrix is dense, because rows
-    cross columns. A shared image links the offsets of all exposures. Without one,
-    each exposure has its own matrix.
+    It is exact if the root before it is. The offsets have standard normal priors, and
+    what the data say about them is ``I + G^T G``, with ``G`` their whitened images.
+    That matrix is dense, because rows cross columns. A shared image links the offsets
+    of all exposures. Without one, each exposure has its own matrix.
     """
 
-    inner: _PixelRoot | _CoupledRoot
+    inner: _PixelRoot | _CoupledRoot | _ImageRoot
     offsets: eqx.Module
     factor: Array  # (groups, size, size), lower
     constant: Array
@@ -480,27 +528,30 @@ class _OffsetRoot(eqx.Module):
     def good(self):
         return self.inner.good
 
-    def _explain(self, white, more=0.0):
-        """Return the best offsets for whitened images, and what they do not explain."""
-        _, *frame = self.good.shape
-        images = self.inner.whiten_transposed(white)
-        whole = (jnp.ones((1, size)) for size in frame)
-        seen = self.offsets.collect(images, *whole)
-        seen = seen.reshape(*self.factor.shape[:2], white.shape[-1]) + more
+    def _best(self, images, more=0.0):
+        """Return the best offsets for images that the root before has solved for."""
+        seen = self.offsets.collect(images)
+        seen = seen.reshape(*self.factor.shape[:2], images.shape[-1]) + more
         solve = jax.vmap(lambda factor, seen: cho_solve((factor, True), seen))
-        values = solve(self.factor, seen)
-        explained = self.inner.whiten(self.offsets.images(values, frame))
-        return values, white.reshape(explained.shape) - explained
+        return solve(self.factor, seen)
+
+    def _light(self, values):
+        """Return the images of offsets ``(groups, size, n)``."""
+        return self.keep(self.offsets.images(values, self.good.shape[1:]))
+
+    def covary(self, x):
+        return self.inner.covary(x) + self._light(self.offsets.collect(x)[..., 0])
 
     def whiten(self, x):
-        values, rest = self._explain(self.inner.whiten(x))
+        values = self._best(self.inner.solve(x))
+        rest = self.inner.whiten(self.keep(x) - self._light(values))
         return _stack(rest, -values)
 
     def whiten_transposed(self, y):
         groups, size, _ = self.factor.shape
+        images = self.inner.whiten_transposed(y[:, : -groups * size])
         values = y[:, -groups * size :].reshape(groups, size, y.shape[-1])
-        _, rest = self._explain(y[:, : -groups * size], values)
-        return self.inner.whiten_transposed(rest)
+        return images - self.inner.solve(self._light(self._best(images, values)))
 
 
 def _read_offsets(inner, offsets, reach, linked):
@@ -515,14 +566,19 @@ def _read_offsets(inner, offsets, reach, linked):
     sets = exposures * offsets.integrations // groups
     length = sum(frame) + 1
     each = jnp.eye(sets)[:, None, :]
+    split = inner.good.size * offsets.integrations
 
     def add(matrix, pattern, windows, columns):
         """Add the columns of the offsets in a pattern, each seen in its window."""
+
+        def look(values):
+            seen = inner.solve(offsets.images(values, frame))
+            return jnp.moveaxis(offsets.collect(seen, *windows), -1, -2)
+
         values = jnp.broadcast_to(each * pattern[:, None], (groups, sets, length, sets))
-        images = offsets.images(values, frame)
-        seen = in_batches(inner.solve, images)
-        found = offsets.collect(seen, *windows)
-        return matrix.at[..., columns].add(found.reshape(*values.shape, len(columns)))
+        found = in_batches(look, values, split)
+        found = found.reshape(groups, sets, length, len(columns), sets)
+        return matrix.at[..., columns].add(jnp.moveaxis(found, -1, -2))
 
     def add_lines(matrix, axis):
         """Add the columns of all rows, or of all columns of pixels."""
@@ -532,18 +588,20 @@ def _read_offsets(inner, offsets, reach, linked):
         @jax.checkpoint
         def add_some(matrix, first):
             lines = first + step * jnp.arange(-(-count // step))
-            near = jnp.abs(at - lines[:, None]) <= reach[axis]
-            near = jnp.where(near & (lines[:, None] < count), 1.0, 0.0)
+            real = lines < count
+            near = (jnp.abs(at - lines[:, None]) <= reach[axis]) & real[:, None]
             windows = [jnp.ones((len(lines), size)) for size in frame]
-            windows[axis] = near
+            windows[axis] = jnp.where(near, 1.0, 0.0)
             pattern = jnp.zeros(length).at[start + at].set(at % step == first)
-            return add(matrix, pattern, windows, start + lines), None
+            # The last line may lie beyond the edge. Its zeros go to the first one.
+            return add(
+                matrix, pattern, windows, start + jnp.where(real, lines, 0)
+            ), None
 
         return jax.lax.scan(add_some, matrix, jnp.arange(step))[0]
 
     matrix = jnp.zeros((groups, sets, length, sets, length))
     matrix = add_lines(add_lines(matrix, 0), 1)
-    whole = [jnp.ones((1, size)) for size in frame]
     alternating = jnp.zeros(length).at[-1].set(1.0)
-    matrix = add(matrix, alternating, whole, jnp.array([length - 1]))
+    matrix = add(matrix, alternating, (), jnp.array([length - 1]))
     return matrix.reshape(groups, sets * length, sets * length)
