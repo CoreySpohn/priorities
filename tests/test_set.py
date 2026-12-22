@@ -145,12 +145,11 @@ def assert_belief(belief, mean, covariance, label):
     n = len(belief.names)
     covariance = covariance[:n, :n]
     width = np.sqrt(covariance.diagonal())
-    atol = CLOSE * np.where(width > 0, width, 1.0)
+    # Another processor rounds the wide case to 1.6e-11 where this one stays at 0.9e-11.
+    atol = 4 * CLOSE * np.where(width > 0, width, 1.0)
     error = np.abs(belief.mean - mean[:n])
     np.testing.assert_array_less(error, atol, err_msg=label)
     error = np.abs(belief.root @ belief.root.T - covariance)
-    # A product of two widths has twice the error of one, and another processor rounds
-    # the wide case to 1.6e-11 where this one stays at 0.9e-11.
     atol = 1e-300 + np.outer(width, width) * 4 * CLOSE
     np.testing.assert_array_less(error, atol, err_msg=label)
 

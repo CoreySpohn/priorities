@@ -49,9 +49,11 @@ def test_insertion():
     for batch in (many, eqx.filter_jit(many)):
         values = batch(process, key, original)
         more = batch(process, key, inserted)
-        # A batch of another size is compiled apart, and may round its last digit apart.
+        # Batches of other sizes are compiled apart and may round apart.
         assert_allclose(values, np.delete(more, 2, axis=0), rtol=4 * EPS, atol=0)
-        assert_array_equal(values[:, :2], batch(prefix, key, original))
+        assert_allclose(
+            values[:, :2], batch(prefix, key, original), rtol=4 * EPS, atol=0
+        )
         first, second, whole = values.reshape(3, len(spans), -1)
         combined = (
             first * ((b - a) / (c - a))[:, None] + second * ((c - b) / (c - a))[:, None]
