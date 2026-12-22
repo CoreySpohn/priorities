@@ -315,6 +315,29 @@ def test_discarded_entries_leave_derivatives_alone(lost):
         assert jnp.isfinite(slopes[3])
 
 
+def test_a_draw_without_noise_has_no_slope_in_it():
+    """A pixel of zero variance is drawn at its mean, and its derivative is finite.
+
+    Fails if a draw differentiates the root of zero.
+    """
+    case = CASES["plain"]
+
+    @eqx.filter_jit
+    def slope(variance):
+        noise = {"before": variance, "after": jnp.zeros(SHAPE)}
+
+        def draw(noise):
+            return build(case | noise, (0, 0)).sample(jax.random.key(0))
+
+        return draw(noise), jax.grad(lambda noise: jnp.sum(draw(noise)))(noise)
+
+    drawn, slopes = slope(jnp.ones(SHAPE).at[0, 1, 2].set(0.0))
+    assert drawn[0, 1, 2] == case["mean"][0, 1, 2]
+    for key in ("before", "after"):
+        assert slopes[key][0, 1, 2] == 0
+        assert np.count_nonzero(slopes[key]) == drawn.size - 1
+
+
 @pytest.mark.parametrize("strength", [32.0, 256.0, 512.0])
 def test_curvature_along_a_well_measured_response(strength):
     """A fit derivative along shared responses keeps the curvature the prior leaves.

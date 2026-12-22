@@ -404,9 +404,11 @@ class SetLaw(AbstractLaw):
         def normal(key, shape=data.shape):
             return jax.random.normal(key, shape, data.dtype)
 
-        def width(variance, where):
-            # A width of zero has no derivative.
-            return jnp.sqrt(jnp.where(where, variance, 1.0))
+        def draw(key, variance):
+            # A width of zero has no derivative, and noise without variance none either.
+            some = variance != 0
+            width = jnp.sqrt(jnp.where(some, variance, 1.0))
+            return jnp.where(some, width * normal(key, variance.shape), 0.0)
 
         if law.offsets is not None:
             noise, lines = jax.random.split(noise)
@@ -416,14 +418,11 @@ class SetLaw(AbstractLaw):
             data = data + law.offsets.images(values, frame)[..., 0]
         light = 0.0 if image is None else image * normal(single, image.shape[1:])
         if law.kernel is None:
-            total = law.before + law.after
-            return data + light + width(total, self._predicted) * normal(noise)
+            total = jnp.where(self._predicted, law.before + law.after, 1.0)
+            return data + light + draw(noise, total)
         early, late = jax.random.split(noise)
-        some = law.before != 0
-        shot = jnp.where(some, width(law.before, some) * normal(early, some.shape), 0.0)
-        some = law.after != 0
-        last = jnp.where(some, width(law.after, some) * normal(late), 0.0)
-        return data + law._read(light + shot, law.kernel) + last
+        light = law._read(light + draw(early, law.before), law.kernel)
+        return data + light + draw(late, law.after)
 
     def log_prob(self, value: Array) -> Array:
         """Return the log density of data, all of them good.
