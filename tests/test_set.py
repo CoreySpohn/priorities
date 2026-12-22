@@ -202,9 +202,10 @@ def test_a_lost_prediction_refuses_the_score():
     Two trials are compared across the edge of what the model predicts. The second one
     would win by losing the worst pixel.
 
-    Fails if either path scores the pixels that are left, if a refused score has a
-    derivative that is not finite, if a bad pixel of the record is blamed on the
-    model, or if a mask or a word that does not fit is taken for a status.
+    Fails if either path scores the pixels that are left, if what the model holds at
+    the lost pixel reaches a refused score or its derivative, if a bad pixel of the
+    record is blamed on the model, or if a mask or a word that does not fit is taken for
+    a status.
     """
     case = CASES["plain"]
     data = jnp.asarray(case["data"]).at[1, 0, 2].set(50.0)
@@ -213,7 +214,8 @@ def test_a_lost_prediction_refuses_the_score():
 
     def trial(shift, status):
         lost = jnp.where(shift > 0, one, 0)
-        law = build(case | {"mean": case["mean"] + shift, "model_status": lost})
+        mean = jnp.where(lost == 0, case["mean"] + shift, jnp.nan)
+        law = build(case | {"mean": mean, "model_status": lost})
         scored = law.given(data, status)
         return scored.log_prob, (scored.status, law.log_prob(data))
 
