@@ -117,8 +117,40 @@ assert abs(flux.root[0, 0]) < 0.25
 
 `marginalize` integrates over the coordinates it drops, with uniform weight, and
 keeps the constant right. An integral over a flat direction diverges, and its
-constant is infinite. `Factor.from_information` builds a factor from a value, a
-gradient and an information matrix, which may be singular.
+constant is infinite.
+
+Both can be carried through `jax.lax.scan`, whose carry must keep its shape. Start a
+belief from a square root, of zeros for a known state, and end each step with
+`select`. Start a factor from rows of zeros, one more than it has names, and end each
+step with `marginalize`. Use the same names in the same order every time.
+
+```python
+import jax
+import jax.numpy as jnp
+import priorities as pr
+
+names = ("drift", "bias")
+start = pr.Gaussian(names, jnp.zeros(2), jnp.zeros((2, 2)))
+total = pr.Factor(names, jnp.zeros(2), jnp.zeros((3, 2)), jnp.zeros(3), 0.0)
+
+
+def visit(carry, datum):
+    belief, total = carry
+    noise = jnp.array([[0.1], [0.0]])
+    belief = pr.Gaussian(names, belief.mean, jnp.hstack([belief.root, noise]))
+    one = pr.Factor(names, jnp.zeros(2), [[1.0, 1.0]], datum[None], 0.0)
+    belief, log_evidence = belief.select(names).given(one)
+    return (belief, total.add(one).marginalize(names)), log_evidence
+
+
+(belief, total), evidence = jax.lax.scan(visit, (start, total), jnp.arange(5.0))
+assert evidence.shape == (5,)
+assert total.rows.shape == (3, 2)
+```
+
+First derivatives are exact, and so are all derivatives of `given`. Second derivatives
+are wrong in a few singular cases of `select`, `log_prob` and `marginalize`, which
+their docstrings name.
 
 These types hold one belief or one likelihood, without a batch: map them with
 `jax.vmap`. They are meant for 64-bit arrays.
@@ -126,7 +158,10 @@ These types hold one belief or one likelihood, without a batch: map them with
 `priorities.testing.check_law(law, key)` checks that a law draws what it scores: over
 its draws the scores average zero, and their covariance equals the information.
 `check_scores` does the same for a draw function, a log density and an information
-matrix. For a discrete law both also sum over the outcomes, with no Monte Carlo error.
+matrix, and `check_shifts` varies every element of the value on its own, which is what
+finds an unscored coupling between pixels. Given the outcomes of a discrete law, the
+first two sum over them without Monte Carlo error, and test the draws by their counts.
+The docstring of `check_scores` says what the test cannot see.
 
 ## Conventions
 
