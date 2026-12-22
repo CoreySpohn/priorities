@@ -1,11 +1,17 @@
 """One Gaussian law for a set of exposures that share unknowns.
 
-``SetLaw`` is linear in its unknowns, so everything here is exact. The noise and the
-unknown of each pixel are one small matrix per pixel, which ``_PixelRoot`` factorizes.
-The unknowns that many pixels share are a likelihood ``Factor`` in whitened pixels, and
-``Gaussian.given`` integrates them out. No matrix over pixels is ever formed.
+``SetLaw`` is linear in its unknowns, so its density is a Gaussian. The noise and the
+unknown of each pixel are whitened first, by a root from ``_roots``. The unknowns that
+many pixels share are a likelihood ``Factor`` in whitened pixels, and ``Gaussian.given``
+integrates them out. No matrix over pixels is ever formed.
+
+Without a coupling between pixels everything here is exact. With one, the root leaves
+out links between pixels that are far apart. The covariance itself is cheap to apply, so
+each score is checked against it, corrected once, and returned with an estimate of its
+error.
 """
 
+import math
 from operator import index
 
 import equinox as eqx
@@ -18,10 +24,13 @@ from jax import Array
 from priorities._distribution import as_float
 from priorities._gaussian import Factor, Gaussian
 from priorities._law import AbstractLaw
-from priorities._records import _LOG_SQRT_2PI
+from priorities._roots import couple, couple_transposed, in_batches, pixel_root
 
 INVALID_VARIANCE = 1 << 10
 """The noise of a pixel has a negative variance, or none at all. A kind of unknown."""
+INACCURATE = 1 << 11
+"""A log density may be off by more than 0.01. A kind of unknown."""
+_MAX_ERROR = 0.01  # tol: statistical, units of log density
 
 
 def _as_words(status):
@@ -36,30 +45,180 @@ def _as_words(status):
     return words.astype(jnp.int32)
 
 
-class GridNoise(eqx.Module):
-    """Variances of the noise in every pixel of every exposure, in squared data units.
+def _optional(array):
+    return None if array is None else as_float(array)
 
-    Neither part may be negative, and their sum must be positive wherever a pixel is
-    data. A law refuses the score otherwise.
+
+class ReadOffsets(eqx.Module):
+    """Offsets that whole lines of pixels share, added when a detector is read.
+
+    In every integration each row has one offset, each column has one, and one more
+    alternates in sign from column to column, positive at column 0. All are independent
+    and normal, with mean zero. Rows are along the last axis of an image.
+
+    What a score costs grows as the square of the number of integrations. Integrations
+    that enter every pixel with the same weights need only one set of offsets, with the
+    standard deviation of their weighted sum.
+
+    Attributes:
+        row: Standard deviation of a row offset in each exposure, shape ``(E,)``.
+        column: The same for a column offset.
+        alternating: The same for the alternating offset.
+        weights: Share of each integration in every recorded pixel, shape
+            ``(E, I, ny, nx)``. None if an exposure is a single integration.
+    """
+
+    row: Array = eqx.field(converter=as_float)
+    column: Array = eqx.field(converter=as_float)
+    alternating: Array = eqx.field(converter=as_float)
+    weights: Array | None = eqx.field(default=None, converter=_optional)
+
+    @property
+    def integrations(self) -> int:
+        """Number of integrations in an exposure."""
+        return 1 if self.weights is None else self.weights.shape[1]
+
+    def images(self, values: Array, frame: tuple[int, int]) -> Array:
+        """Return the images of some offsets, in units of their standard deviations.
+
+        Args:
+            values: Values, shape ``(E, I * (ny + nx + 1), n)`` or any other that has
+                the same order. Each integration has its rows, then its columns, then
+                the alternating one.
+            frame: Shape ``(ny, nx)`` of an exposure.
+
+        Returns:
+            Images of shape ``(E, ny, nx, n)``.
+        """
+        ny, nx = frame
+        values = values.reshape(
+            len(self.row), self.integrations, ny + nx + 1, values.shape[-1]
+        )
+        rows, columns, alternating = jnp.split(values, [ny, ny + nx], axis=2)
+        along = _times(self.row, rows)
+        across = _times(self.column, columns)
+        across = across + _times(self.alternating, alternating) * _signs(nx)[:, None]
+        if self.weights is None:
+            return along[:, 0, :, None] + across[:, 0, None]
+        weights = self.weights[..., None]
+        return jnp.sum(weights * (along[:, :, :, None] + across[:, :, None]), axis=1)
+
+    def collect(self, images: Array, rows: Array, columns: Array) -> Array:
+        """Apply the transpose of ``images``, once for each of ``m`` windows.
+
+        Args:
+            images: Images of shape ``(E, ny, nx, n)``.
+            rows: Weights of the rows in each window, shape ``(m, ny)``.
+            columns: Weights of the columns in each window, shape ``(m, nx)``.
+
+        Returns:
+            Values of shape ``(E, I, ny + nx + 1, n, m)``, in the order of ``images``.
+        """
+        weights = 1.0 if self.weights is None else self.weights[..., None]
+        split = weights * images[:, None]
+        along = jnp.einsum("eiyxn,mx,my->eiynm", split, columns, rows)
+        across = jnp.einsum("eiyxn,my,mx->eixnm", split, rows, columns)
+        signs = _signs(columns.shape[1])
+        alternating = jnp.einsum("eixnm,x->einm", across, signs)[:, :, None]
+        parts = [
+            _times(self.row, along),
+            _times(self.column, across),
+            _times(self.alternating, alternating),
+        ]
+        return jnp.concatenate(parts, axis=2)
+
+    @property
+    def variance(self) -> Array:
+        """Variance of an offset in each exposure, before the weights, ``(E,)``."""
+        return self.row**2 + self.column**2 + self.alternating**2
+
+
+def _times(widths, values):
+    """Scale the values of each exposure."""
+    return widths.reshape(-1, *(1,) * (values.ndim - 1)) * values
+
+
+def _signs(count):
+    return jnp.where(jnp.arange(count) % 2 == 0, 1.0, -1.0)
+
+
+class GridNoise(eqx.Module):
+    """Noise of the pixels of every exposure, in the units of the data.
+
+    Neither variance may be negative, and every pixel that is data needs some noise of
+    its own. A law refuses the score otherwise.
+
+    With a ``kernel``, what enters ``before`` it is charge, and the charge of a pixel
+    that is badly read, or lies outside the frame, still reaches its neighbors. So
+    ``before`` must be right wherever it reaches a recorded pixel, and it may cover a
+    margin around the frame: ``ky // 2`` more rows and ``kx // 2`` more columns on every
+    side. Give the margin for a window cut from a larger array. Without it, nothing
+    comes from outside, as at the edge of a whole array.
 
     Attributes:
         before: Variance of what enters before neighboring pixels couple, such as
-            the noise of the light, shape ``(E, ny, nx)``.
-        after: Variance of what is added last, such as read noise, same shape.
+            the noise of the light, shape ``(E, ny, nx)``, plus any margin.
+        after: Variance of what is added last, such as read noise, ``(E, ny, nx)``.
+        kernel: Coupling of neighboring pixels, shape ``(ky, kx)``, both odd, or None.
+            Entry ``(a, b)`` is the share of the charge of a pixel that is read
+            ``a - ky // 2`` rows and ``b - kx // 2`` columns further on.
+        offsets: Offsets that lines of pixels share, added after the coupling, or None.
     """
 
     before: Array = eqx.field(converter=as_float)
     after: Array = eqx.field(converter=as_float)
+    kernel: Array | None = eqx.field(default=None, converter=_optional)
+    offsets: ReadOffsets | None = None
+
+    def __check_init__(self):
+        if self.kernel is not None and (
+            self.kernel.ndim != 2 or any(size % 2 == 0 for size in self.kernel.shape)
+        ):
+            raise ValueError(f"kernel must be odd by odd, got {self.kernel.shape}")
 
     @property
     def variance(self) -> Array:
         """Variance of the noise of each pixel."""
-        return self.before + self.after
+        variance = self._independent
+        if self.offsets is None:
+            return variance
+        shared = self.offsets.variance[:, None, None]
+        if self.offsets.weights is None:
+            return variance + shared
+        return variance + shared * jnp.sum(self.offsets.weights**2, axis=1)
+
+    @property
+    def _independent(self):
+        if self.kernel is None:
+            return self.before + self.after
+        return self._read(self.before, self.kernel**2) + self.after
+
+    def covary(self, x, image=None):
+        """Apply the covariance to images ``(E, ny, nx, n)``, without the offsets.
+
+        Args:
+            x: The images.
+            image: Response to the unknown of each pixel, to be included.
+        """
+        charge = couple_transposed(x, self.kernel, self.before.shape[1:])
+        light = self.before[..., None] * charge
+        if image is not None:
+            single = image[..., None]
+            light = light + single * jnp.sum(single * charge, axis=0)
+        return couple(light, self.kernel, x.shape[1:3]) + self.after[..., None] * x
+
+    def _read(self, charge, kernel):
+        """Couple charge ``(E, ny, nx)``, and leave the margin out."""
+        return couple(charge[..., None], kernel, self.after.shape[1:])[..., 0]
 
     def _is_invalid(self):
         """Say where the variances are finite and impossible, or leave no noise."""
-        impossible = (self.before < 0) | (self.after < 0) | (self.variance <= 0)
-        return impossible & jnp.isfinite(self.variance)
+        negative = self.before < 0
+        if self.kernel is not None:
+            negative = self._read(negative * 1.0, jnp.ones_like(self.kernel)) > 0
+        variance = self._independent
+        impossible = negative | (self.after < 0) | (variance <= 0)
+        return impossible & jnp.isfinite(variance)
 
 
 class SetLaw(AbstractLaw):
@@ -74,6 +233,10 @@ class SetLaw(AbstractLaw):
     for the whole set. A calibration, a drift and a star image differ only in their
     prior and in which exposures read them.
 
+    A ``kernel`` in the noise couples ``image[e] * s`` and the noise of the light. But
+    ``mean`` and ``response`` are always those of the recorded data. Whoever gives them
+    couples them, light from outside the frame included.
+
     The unknowns are departures from the values at which the model was evaluated, so
     ``mean`` is the model at ``u = 0``. That point must not depend on the data.
 
@@ -81,6 +244,11 @@ class SetLaw(AbstractLaw):
     anything, NaN included, and so do its draws. Data recorded there refuse the
     score. To score fewer pixels, the owner of the data marks them unknown in
     the record, once and before any trial. That choice must not depend on the trial.
+
+    The law does not spread a status. Where the charge of a pixel is unknown, so is the
+    mean of every pixel that it reaches, and whoever gives the mean must say so. The
+    noise and the image of such a pixel then reach no recorded pixel and are not read.
+    If they do reach one and are not finite, the score is NaN.
 
     To draw several sets from one truth, or to know the truth of a draw, draw the
     unknowns first and replace ``belief`` by a known value, a root of zeros.
@@ -93,8 +261,8 @@ class SetLaw(AbstractLaw):
             Usual are the variances of the model tried, which do, and the values of
             the last fit, held fixed, which do not.
         image: Response to the unknown of each pixel, in its prior widths, same shape
-            as ``mean``, or None. The unknown is not part of ``belief``, so exposures
-            that share one must be in one law.
+            as ``noise.before``, or None. The unknown is not part of ``belief``, so
+            exposures that share one must be in one law.
         response: Derivative of the mean, shape ``(E, ny, nx, K)``.
         belief: What is believed about the unknowns. It may name more than are read.
         reads: For each exposure, the ``K`` positions in ``belief.names`` that the
@@ -105,9 +273,7 @@ class SetLaw(AbstractLaw):
     mean: Array = eqx.field(converter=as_float)
     status: Array = eqx.field(converter=_as_words)
     noise: GridNoise
-    image: Array | None = eqx.field(
-        converter=lambda image: None if image is None else as_float(image)
-    )
+    image: Array | None = eqx.field(converter=_optional)
     response: Array = eqx.field(converter=as_float)
     belief: Gaussian
     reads: tuple[tuple[int, ...], ...] = eqx.field(
@@ -119,17 +285,32 @@ class SetLaw(AbstractLaw):
         shape = self.mean.shape
         if len(shape) != 3:
             raise ValueError(f"mean must be (E, ny, nx), got {shape}")
-        images = {
-            "status": self.status,
-            "noise.before": self.noise.before,
-            "noise.after": self.noise.after,
-            "image": self.mean if self.image is None else self.image,
-        }
-        for name, array in images.items():
+        frames = {"status": self.status, "noise.after": self.noise.after}
+        for name, array in frames.items():
             if array.shape != shape:
                 raise ValueError(f"{name} has shape {array.shape}, and mean {shape}")
+        # Charge may have a margin, from which it is coupled into the frame.
+        grids = [shape]
+        if self.noise.kernel is not None:
+            ky, kx = self.noise.kernel.shape
+            grids.append((shape[0], shape[1] + ky - 1, shape[2] + kx - 1))
+        grid = self.noise.before.shape
+        if grid not in grids:
+            raise ValueError(f"noise.before has shape {grid}, and mean {shape}")
+        if self.image is not None and self.image.shape != grid:
+            raise ValueError(f"image has shape {self.image.shape}, not {grid}")
         if self.response.ndim != 4 or self.response.shape[:3] != shape:
             raise ValueError(f"response must be {shape} + (K,): {self.response.shape}")
+        offsets = self.noise.offsets
+        if offsets is not None:
+            for name in ("row", "column", "alternating"):
+                if getattr(offsets, name).shape != shape[:1]:
+                    raise ValueError(f"offsets.{name} needs one width per exposure")
+            weights = offsets.weights
+            if weights is not None and (
+                weights.ndim != 4 or (weights.shape[0], *weights.shape[2:]) != shape
+            ):
+                raise ValueError(f"offsets.weights must be (E, I, ny, nx) for {shape}")
         columns = self.response.shape[3]
         if [len(at) for at in self.reads] != [columns] * shape[0]:
             raise ValueError("reads needs one position per column, for each exposure")
@@ -148,6 +329,43 @@ class SetLaw(AbstractLaw):
     def _predicted(self):
         return ~is_unknown(self.status)
 
+    def _reaching(self, used):
+        """Return the noise and the image, with zero where they reach no used pixel.
+
+        What they hold there may be anything. It must not spoil a pixel nearby.
+        """
+        noise, image = self.noise, self.image
+        if noise.kernel is not None:
+            any_share = jnp.ones_like(noise.kernel)
+            grid = noise.before.shape[1:]
+            fed = couple_transposed(used[..., None] * 1.0, any_share, grid)[..., 0] > 0
+            image = None if image is None else jnp.where(fed, image, 0.0)
+            clean = jnp.where(fed, noise.before, 0.0), jnp.where(used, noise.after, 0.0)
+            noise = eqx.tree_at(lambda noise: (noise.before, noise.after), noise, clean)
+        if noise.offsets is not None and noise.offsets.weights is not None:
+            weights = jnp.where(used[:, None], noise.offsets.weights, 0.0)
+            noise = eqx.tree_at(lambda noise: noise.offsets.weights, noise, weights)
+        return noise, image
+
+    def _correct(self, noise, image, used, solve, miss):
+        """Compare the solve with the covariance itself, which is cheap to apply.
+
+        Returns:
+            What to add to the log density for the links that the root leaves out of
+            the solve, and an estimate of the error that remains.
+        """
+        solved = solve(miss)
+        covered = noise.covary(solved, image)
+        if noise.offsets is not None:
+            frame = miss.shape[1:3]
+            whole = [jnp.ones((1, size)) for size in frame]
+            values = noise.offsets.collect(solved, *whole)[..., 0]
+            covered = covered + noise.offsets.images(values, frame)
+        shared = self._respond(self.belief.root)
+        covered = covered + shared @ jnp.einsum("eyxr,eyxn->rn", shared, solved)
+        rest = jnp.where(used[..., None], miss - covered, 0.0)
+        return -0.5 * jnp.sum(solved * rest), 0.5 * jnp.abs(jnp.sum(rest * solve(rest)))
+
     @property
     def center(self) -> Array:
         """Mean of the data over the belief, shape ``(E, ny, nx)``."""
@@ -157,10 +375,13 @@ class SetLaw(AbstractLaw):
     def variance(self) -> Array:
         """Variance of each pixel, unknowns included, shape ``(E, ny, nx)``."""
         shared = jnp.sum(self._respond(self.belief.root) ** 2, axis=-1)
-        total = self.noise.variance + shared
-        if self.image is None:
+        noise, image = self._reaching(self._predicted)
+        total = noise.variance + shared
+        if image is None:
             return total
-        return total + jnp.where(self._predicted, self.image, 0.0) ** 2
+        if noise.kernel is None:
+            return total + jnp.where(self._predicted, image, 0.0) ** 2
+        return total + noise._read(image**2, noise.kernel**2)
 
     def sample(self, key: Array) -> Array:
         """Draw the data of all exposures, with the unknowns drawn once.
@@ -174,11 +395,31 @@ class SetLaw(AbstractLaw):
         shared, single, noise = jax.random.split(key, 3)
         unknowns = self.belief.sample(shared)
         data = self.mean + self._respond(unknowns[:, None])[..., 0]
-        if self.image is not None:
-            shape = self.image.shape[1:]
-            data = data + self.image * jax.random.normal(single, shape, data.dtype)
-        width = jnp.sqrt(jnp.where(self._predicted, self.noise.variance, 1.0))
-        return data + width * jax.random.normal(noise, data.shape, data.dtype)
+        law, image = self._reaching(self._predicted)
+
+        def normal(key, shape=data.shape):
+            return jax.random.normal(key, shape, data.dtype)
+
+        def width(variance, where):
+            # A width of zero has no derivative.
+            return jnp.sqrt(jnp.where(where, variance, 1.0))
+
+        if law.offsets is not None:
+            noise, lines = jax.random.split(noise)
+            frame = data.shape[1:]
+            shape = (len(data), law.offsets.integrations, sum(frame) + 1)
+            values = normal(lines, shape)[..., None]
+            data = data + law.offsets.images(values, frame)[..., 0]
+        light = 0.0 if image is None else image * normal(single, image.shape[1:])
+        if law.kernel is None:
+            total = law.before + law.after
+            return data + light + width(total, self._predicted) * normal(noise)
+        early, late = jax.random.split(noise)
+        some = law.before != 0
+        shot = jnp.where(some, width(law.before, some) * normal(early, some.shape), 0.0)
+        some = law.after != 0
+        last = jnp.where(some, width(law.after, some) * normal(late), 0.0)
+        return data + law._read(light + shot, law.kernel) + last
 
     def log_prob(self, value: Array) -> Array:
         """Return the log density of data, all of them good.
@@ -202,6 +443,11 @@ class SetLaw(AbstractLaw):
         predicting less. A value that is not finite is not hidden: it makes the score
         NaN. ``Scored.status`` holds the reason in each case.
 
+        With a coupling the log density has an error, which ``Scored.error`` estimates,
+        and the score is refused if that exceeds 0.01. The belief, ``solve`` and all
+        derivatives have a relative error of the same origin, about as large as
+        ``Scored.error`` divided by the root of the number of pixels.
+
         Args:
             data: Recorded data, shape ``(E, ny, nx)``.
             status: Status words of the data, of that shape or one that broadcasts
@@ -217,32 +463,72 @@ class SetLaw(AbstractLaw):
         recorded = ~is_unknown(words)
         good = recorded & self._predicted
         invalid = good & self.noise._is_invalid()
-        pixels = _PixelRoot(self.noise, self.image, good & ~invalid)
+        used = good & ~invalid
+        noise, image = self._reaching(used)
+        pixels = pixel_root(noise, image, used)
 
         count = len(self.belief.names)
-        rows = pixels.whiten(self._respond(jnp.eye(count, dtype=self.mean.dtype)))
+        changes = self._respond(jnp.eye(count, dtype=self.mean.dtype))
+        coupled = noise.kernel is not None
+        whiten = pixels.whiten
+        rows = in_batches(whiten, changes) if coupled else whiten(changes)
+        size = math.prod(rows.shape[:3])
         factor = Factor(
             self.belief.names,
             jnp.zeros(count, self.mean.dtype),
-            rows.reshape(self.mean.size, count),
-            pixels.whiten((data - self.mean)[..., None]).ravel(),
+            rows.reshape(size, count),
+            whiten((data - self.mean)[..., None]).ravel(),
             pixels.constant,
         )
         belief, log_prob, learned = self.belief._condition(factor)
+        columns = learned[:size].reshape(*rows.shape[:3], -1)
+        solve = _Solve(pixels, columns, learned[size:], coupled)
+        error = jnp.zeros_like(log_prob)
+        inaccurate = 0
+        if coupled:
+            miss = jnp.where(used, data - self.center, 0.0)
+            change, error = jax.lax.stop_gradient(
+                self._correct(noise, image, used, solve, miss[..., None])
+            )
+            log_prob, error = log_prob + change, error + pixels.error
+            inaccurate = jnp.where(error > _MAX_ERROR, INACCURATE, 0)
 
         reasons = jnp.where(recorded, words | self.status, 0)
         reasons = reasons | jnp.where(invalid, INVALID_VARIANCE, 0)
-        reason = jnp.bitwise_or.reduce(reasons, axis=None)
+        reason = jnp.bitwise_or.reduce(reasons, axis=None) | inaccurate
         broken = jnp.any(recorded & ~jnp.isfinite(data)) | ~jnp.isfinite(log_prob)
         log_prob = jnp.where(is_unknown(reason), -jnp.inf, log_prob)
         return Scored(
             jnp.where(broken, jnp.nan, log_prob),
             reason | jnp.where(broken, NONFINITE, 0),
             belief,
-            pixels,
-            learned[: self.mean.size].reshape(*shape, -1),
-            learned[self.mean.size :],
+            error,
+            solve,
         )
+
+
+class _Solve(eqx.Module):
+    """The inverse covariance of the data, unknowns integrated out."""
+
+    pixels: eqx.Module
+    # Orthonormal columns: the whitened response to the root of the belief, one whitened
+    # image per column, and below it the matrix (r, r) that turns the prior root into
+    # that root.
+    learned: Array
+    turn: Array
+    coupled: bool = eqx.field(static=True)
+
+    def __call__(self, x):
+        # What the columns span is taken out of the images, with zeros below them. Once
+        # is enough in exact numbers. An image close to a well measured response leaves
+        # mostly rounding, and the second time removes the part of it that matters.
+        white = self.pixels.whiten(x)
+        along = jnp.einsum("eyxr,eyxn->rn", self.learned, white)
+        white = white - jnp.einsum("eyxr,rn->eyxn", self.learned, along)
+        below = -self.turn @ along
+        along = jnp.einsum("eyxr,eyxn->rn", self.learned, white) + self.turn.T @ below
+        white = white - jnp.einsum("eyxr,rn->eyxn", self.learned, along)
+        return self.pixels.whiten_transposed(white)
 
 
 class Scored(eqx.Module):
@@ -254,27 +540,27 @@ class Scored(eqx.Module):
         status: Status words of the model and the data combined over the recorded
             pixels. A pixel that the record itself calls unknown does not count.
             ``hwoutils.status.is_unknown`` holds when the score is refused or NaN, and
-            the bits say why: those of the model, ``INVALID_VARIANCE`` or
-            ``hwoutils.status.NONFINITE``.
+            the bits say why: those of the model, ``INVALID_VARIANCE``,
+            ``INACCURATE`` or ``hwoutils.status.NONFINITE``.
         belief: The unknowns after the data, relative to the same point as before.
             After a refused score it and ``solve`` cover the usable pixels only. They
             are then for diagnosis, not a start for the next law.
+        error: Estimated error of ``log_prob``, usually too large. Zero without a
+            coupling, when everything is exact but for rounding.
     """
 
     log_prob: Array
     status: Array
     belief: Gaussian
-    _pixels: "_PixelRoot"
-    # Orthonormal columns: the whitened response to the root of the belief, an image per
-    # column, and below it the matrix (r, r) that turns the prior root into that root.
-    _learned: Array
-    _turn: Array
+    error: Array
+    _solve: _Solve
 
     def solve(self, x: Array) -> Array:
         """Apply the inverse covariance of the data, unknowns integrated out.
 
         The factorization is already done. Each image costs four passes over the
-        pixels for every column of the root of the belief.
+        pixels for every column of the root of the belief. A coupling adds up to 800
+        passes for a 3 by 3 kernel, a shared image and offsets, a few images at a time.
 
         Args:
             x: Images of shape ``(E, ny, nx, n)``. Pixels that are not data are not
@@ -283,62 +569,8 @@ class Scored(eqx.Module):
         Returns:
             Images of the same shape, zero at pixels that are not data.
         """
-        shape = self._learned.shape[:3]
+        shape = self._solve.pixels.good.shape
         if x.ndim != 4 or x.shape[:3] != shape:
             raise ValueError(f"expected images of shape {shape} + (n,), got {x.shape}")
-        # What the columns span is taken out of the images, with zeros below them. Once
-        # is enough in exact numbers. An image close to a well measured response leaves
-        # mostly rounding, and the second time removes the part of it that matters.
-        white = self._pixels.whiten(x)
-        along = jnp.einsum("eyxr,eyxn->rn", self._learned, white)
-        white = white - jnp.einsum("eyxr,rn->eyxn", self._learned, along)
-        below = -self._turn @ along
-        along = jnp.einsum("eyxr,eyxn->rn", self._learned, white) + self._turn.T @ below
-        white = white - jnp.einsum("eyxr,rn->eyxn", self._learned, along)
-        return self._pixels.whiten_transposed(white)
-
-
-class _PixelRoot(eqx.Module):
-    """A root of the inverse covariance of the pixels at fixed shared unknowns.
-
-    ``W.T @ W`` is that inverse, and zero for a pixel that is not data. Without
-    coupling the covariance of one pixel over the exposures is ``diag(v) + a a^T``. Then
-    ``W = (1 - shrink * b b^T) diag(scale)``, with ``scale = 1 / sqrt(v)`` and ``b`` the
-    scaled ``a``.
-
-    This is the only place that knows how the noise links pixels.
-    """
-
-    good: Array
-    scale: Array
-    image: Array | None
-    shrink: Array | None
-    constant: Array  # log density of data that match the model
-
-    def __init__(self, noise, image, good):
-        variance = jnp.where(good, noise.variance, 1.0)
-        self.good = good
-        self.scale = jnp.where(good, 1 / jnp.sqrt(variance), 0.0)
-        volume = 0.5 * jnp.sum(jnp.log(variance))
-        self.image = self.shrink = None
-        if image is not None:
-            self.image = jnp.where(good, image, 0.0) * self.scale
-            length = jnp.sqrt(1 + jnp.sum(self.image**2, axis=0))
-            self.shrink = 1 / (length * (1 + length))
-            volume = volume + jnp.sum(jnp.log(length))
-        self.constant = -volume - jnp.sum(good) * _LOG_SQRT_2PI
-
-    def _contract(self, x):
-        if self.image is None:
-            return x
-        along = jnp.einsum("eyx,eyxn->yxn", self.image, x)
-        return x - jnp.einsum("eyx,yx,yxn->eyxn", self.image, self.shrink, along)
-
-    def whiten(self, x):
-        """Apply ``W`` to images ``(E, ny, nx, n)``."""
-        inside = jnp.where(self.good[..., None], x, 0.0)
-        return self._contract(inside * self.scale[..., None])
-
-    def whiten_transposed(self, x):
-        """Apply the transpose of ``W``."""
-        return self._contract(x) * self.scale[..., None]
+        # Pixels that are coupled need many passes over every image.
+        return in_batches(self._solve, x) if self._solve.coupled else self._solve(x)
