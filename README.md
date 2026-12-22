@@ -276,3 +276,57 @@ only runtime dependencies.
 ```bash
 pip install priorities
 ```
+
+A real detector links its pixels. Part of the charge of a pixel is read in its neighbors,
+which is the `kernel` of `GridNoise`. Whole rows and columns share an offset in every
+read, which `ReadOffsets` holds together with one that alternates from column to column.
+Leaving out either makes errors look too small.
+
+```python
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
+import jax.numpy as jnp
+import priorities as pr
+
+shape = (2, 8, 8)
+light = jnp.full((2, 10, 10), 100.0)  # one more pixel on every side
+share = 0.005
+kernel = jnp.array([[0, share, 0], [share, 1 - 4 * share, share], [0, share, 0]])
+law = pr.SetLaw(
+    mean=jnp.full(shape, 100.0),
+    status=jnp.zeros(shape, int),
+    noise=pr.GridNoise(
+        before=light,
+        after=jnp.full(shape, 9.0),
+        kernel=kernel,
+        offsets=pr.ReadOffsets(
+            row=jnp.full(2, 1.0), column=jnp.full(2, 3.0), alternating=jnp.full(2, 0.5)
+        ),
+    ),
+    image=0.2 * light,
+    response=jnp.zeros((*shape, 0)),
+    belief=pr.Gaussian((), jnp.zeros(0), jnp.zeros((0, 0))),
+    reads=((), ()),
+)
+scored = law.given(law.sample(jax.random.key(0)), 0)
+assert scored.status == 0
+assert scored.error < 1e-6
+```
+
+- **Charge has its own grid.** `before` and `image` describe charge, and a pixel outside
+  the frame still feeds the pixels at its edge. For a window cut from a larger array, give
+  both a margin of half the kernel on every side. `mean`, `response` and `after` belong to
+  the recorded data, so they have the shape of the frame and the coupling is already in
+  the first two.
+- **A bad read keeps its charge.** A pixel that the record leaves out still feeds its
+  neighbors, so its `before` counts.
+- **The law does not spread a status.** Where the charge of a pixel is unknown, the mean
+  of its neighbors is too. Whoever computes the mean marks them.
+- **With a kernel the density is not exact.** It leaves out links between pixels that are
+  more than three times the reach of the kernel apart. `scored.error` estimates what
+  that does to the log density, and a score that may be off by more than 0.01 is refused with
+  `INACCURATE`. That takes a coupling of about five percent to each neighbor.
+- **Offsets cost memory.** All offsets of the exposures that share an image go into one
+  matrix, `E * I * (ny + nx + 1)` numbers a side for `I` integrations.
