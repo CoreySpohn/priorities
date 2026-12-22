@@ -691,3 +691,55 @@ def test_groups_that_do_not_belong_together_are_refused():
     refused = law.given(broken, 0)
     assert np.isnan(refused.log_prob)
     assert refused.status & NONFINITE
+
+
+def test_another_mean_is_scored_with_the_factorization_of_the_first():
+    """Fails if ``rescore`` differs from ``given``, in the score or what it knows.
+
+    A law gets other means, of the data and of the belief, and other data. Then other
+    pixels are recorded, which it has to score from the start. For one group and two.
+    """
+    cases, grouped = _two_groups()
+    single = build(cases[0])
+
+    def moved(law, mean):
+        belief = Gaussian(law.belief.names, law.belief.mean + 0.3, law.belief.root)
+        if isinstance(law, GroupedLaw):
+            laws = [
+                eqx.tree_at(lambda one: one.mean, one, one.mean + mean)
+                for one in law.groups
+            ]
+            return GroupedLaw(laws, belief)
+        return SetLaw(
+            law.mean + mean,
+            law.status,
+            law.noise,
+            law.image,
+            law.response,
+            belief,
+            law.reads,
+        )
+
+    for law in (single, grouped):
+        several = isinstance(law, GroupedLaw)
+        data = tuple(case["data"] for case in cases)
+        status = tuple(case["status"] for case in cases)
+        if not several:
+            data, status = data[0], status[0]
+        first = law.given(data, status)
+        other = moved(law, 0.7)
+        fewer = jax.tree.map(lambda words: words.copy(), status)
+        (fewer[0] if several else fewer)[0, 1, 2] = BAD
+        for words in (status, fewer):
+            score = eqx.filter_jit(lambda f, law, x, w: f.rescore(law, x, w))
+            got, wanted = score(first, other, data, words), other.given(data, words)
+            assert got.status == wanted.status
+            assert got.log_prob == pytest.approx(float(wanted.log_prob), rel=CLOSE)
+            np.testing.assert_allclose(got.belief.mean, wanted.belief.mean, 1e-10)
+            np.testing.assert_allclose(got.belief.root, wanted.belief.root, 1e-10)
+            stacks = jax.tree.map(lambda _: jnp.asarray(IMAGES), data)
+            np.testing.assert_allclose(
+                jax.tree.leaves(got.solve(stacks)),
+                jax.tree.leaves(wanted.solve(stacks)),
+                atol=1e-10,
+            )

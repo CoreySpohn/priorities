@@ -25,7 +25,7 @@ from hwoutils.status import NONFINITE, is_unknown
 from jax import Array
 
 from priorities._distribution import as_float
-from priorities._gaussian import Factor, Gaussian
+from priorities._gaussian import Factor, Gaussian, _log_volume
 from priorities._law import AbstractLaw
 from priorities._roots import (
     couple,
@@ -483,10 +483,7 @@ class SetLaw(AbstractLaw):
             The root of the pixels, the whitened response, the whitened misfit at a
             belief of zero, the pixels used, the reasons and whether data are broken.
         """
-        recorded = ~is_unknown(words)
-        good = recorded & self._predicted
-        invalid = good & self.noise._is_invalid()
-        used = good & ~invalid
+        used, reason, broken = self._words(data, words)
         noise, image = self._reaching(used)
         pixels = pixel_root(noise, image, used)
         units = jnp.eye(len(self.belief.names), dtype=self.mean.dtype)
@@ -495,11 +492,18 @@ class SetLaw(AbstractLaw):
         coupled = noise.kernel is not None
         rows = in_batches(whiten, changes, used.size) if coupled else whiten(changes)
         miss = whiten((data - self.mean)[..., None]).ravel()
+        return pixels, rows, miss, used, reason, broken
+
+    def _words(self, data, words):
+        """Return the pixels used, the reasons and whether data are broken."""
+        recorded = ~is_unknown(words)
+        good = recorded & self._predicted
+        invalid = good & self.noise._is_invalid()
         reasons = jnp.where(recorded, words | self.status, 0)
         reasons = reasons | jnp.where(invalid, INVALID_VARIANCE, 0)
         reason = jnp.bitwise_or.reduce(reasons, axis=None)
         broken = jnp.any(recorded & ~jnp.isfinite(data))
-        return pixels, rows, miss, used, reason, broken
+        return good & ~invalid, reason, broken
 
 
 def _score(laws, data, words) -> "Scored":
@@ -541,6 +545,37 @@ def _score(laws, data, words) -> "Scored":
         reason | jnp.where(broken, NONFINITE, 0),
         after,
         error,
+        solve,
+    )
+
+
+def _score_again(solve, laws, data, used, reasons, broken) -> "Scored":
+    """Score other means with the factorization of an earlier score, without coupling.
+
+    ``solve.turn`` is the inverse of the triangle that the conditioning formed, so it
+    holds the volume, and the columns of ``solve.learned`` the whitened design.
+    """
+    belief = laws[0].belief
+    white = [
+        root.whiten((d - law.center)[..., None])
+        for root, law, d in zip(solve.pixels, laws, data, strict=True)
+    ]
+    along = _dot(solve.learned, white)
+    left = solve._without(white, along)
+    z = solve.turn @ along
+    misfit = reduce(add, [jnp.vdot(x, x) for x in left]) + jnp.vdot(z, z)
+    constant = reduce(add, [root.constant for root in solve.pixels])
+    log_prob = constant - 0.5 * misfit + _log_volume(solve.turn)
+    root = belief.root @ solve.turn
+    after = Gaussian(belief.names, belief.mean + belief.root @ z[:, 0], root)
+    reason = reduce(jnp.bitwise_or, reasons)
+    broken = reduce(jnp.logical_or, broken) | ~jnp.isfinite(log_prob)
+    log_prob = jnp.where(is_unknown(reason), -jnp.inf, log_prob)
+    return Scored(
+        jnp.where(broken, jnp.nan, log_prob),
+        reason | jnp.where(broken, NONFINITE, 0),
+        after,
+        jnp.zeros_like(log_prob),
         solve,
     )
 
@@ -670,6 +705,50 @@ class Scored(eqx.Module):
     belief: Gaussian
     error: Array
     _solve: _Solve
+
+    def rescore(self, law: "SetLaw | GroupedLaw", data, status) -> "Scored":
+        """Score another mean with the factorization of this score.
+
+        It returns what ``law.given(data, status)`` returns, and costs a few passes
+        over the pixels instead of a factorization. ``law`` has to differ from the law
+        of this score in its means only: ``mean``, and the mean of ``belief``. Its
+        noise, image, response and the root of its belief must be the same. They are
+        not compared. Another set of recorded pixels, and pixels that are coupled, are
+        scored from the start.
+
+        Args:
+            law: The law, with its other means.
+            data: As for ``law.given``. It may differ from the data of this score.
+            status: As for ``law.given``.
+        """
+        grouped = isinstance(law, GroupedLaw)
+        laws = law._laws() if grouped else (law,)
+        data = tuple(data) if grouped else (data,)
+        if not isinstance(status, tuple | list):
+            status = (status,) * len(data)
+        words = [
+            jnp.broadcast_to(_as_words(each), one.mean.shape)
+            for each, one in zip(status, laws, strict=True)
+        ]
+        if any(self._solve.coupled):
+            return _score(laws, data, words)
+        parts = [one._words(d, w) for one, d, w in zip(laws, data, words, strict=True)]
+        used, reasons, broken = zip(*parts, strict=True)
+        same = reduce(
+            jnp.logical_and,
+            [
+                jnp.all(u == root.good)
+                for u, root in zip(used, self._solve.pixels, strict=True)
+            ],
+        )
+
+        def again():
+            return _score_again(self._solve, laws, data, used, reasons, broken)
+
+        def anew():
+            return _score(laws, data, words)
+
+        return jax.lax.cond(same, again, anew)
 
     def solve(self, x):
         """Apply the inverse covariance of the data, unknowns integrated out.
