@@ -19,6 +19,7 @@ from priorities._composite import Mixture, MultivariateNormal, TruncatedDistribu
 from priorities._distribution import AbstractDistribution
 from priorities._gaussian import Factor, Gaussian
 from priorities._law import AbstractLaw
+from priorities._process import Path, Process
 from priorities._records import (
     Beta,
     HalfNormal,
@@ -45,6 +46,8 @@ __all__ = [
     "Mixture",
     "MultivariateNormal",
     "Normal",
+    "Path",
+    "Process",
     "Rayleigh",
     "Scored",
     "SetLaw",

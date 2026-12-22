@@ -39,7 +39,7 @@ RECORDS = {
 }
 LAWS = {"AbstractLaw", "AbstractDistribution", "Gaussian", "SetLaw"}
 # What a law is built from or returns.
-PARTS = {"Factor", "GridNoise", "Scored"}
+PARTS = {"Factor", "GridNoise", "Path", "Process", "Scored"}
 FUNCTIONS = {"to_real", "from_real", "real_log_prob"}
 
 
