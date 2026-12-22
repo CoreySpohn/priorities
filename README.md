@@ -78,6 +78,56 @@ says before tracing whether `icdf` exists, and `Mixture(mixing_logits,
 component_distribution)` takes its weights as logits rather than a
 categorical distribution.
 
+## Laws, beliefs and likelihoods
+
+Every distribution above is an `AbstractLaw`: something with `sample(key)` and
+`log_prob(value)`. A noise model of a detector or a belief about a state is a
+law too, without a support or a map to the unit cube.
+
+`Gaussian` is a belief about named coordinates, held as a mean and a root of the
+covariance. A row of zeros in the root is a known value. `Factor` is what data say
+about named coordinates: a log likelihood that is quadratic about a stored point,
+with its constant. It may leave directions flat.
+
+```python
+import jax.numpy as jnp
+import priorities as pr
+
+# A flux and a gain with prior widths 2 and 0.1, and an offset known to be 0.5.
+prior = pr.Gaussian(
+    names=("flux", "gain", "offset"),
+    mean=jnp.array([1.0, 0.0, 0.5]),
+    root=jnp.diag(jnp.array([2.0, 0.1, 0.0])),
+)
+
+# Two visits. Each measures flux + gain, so neither can tell the two apart.
+visit = pr.Factor(("flux", "gain"), jnp.zeros(2), [[5.0, 5.0]], [6.0], 0.0)
+both = visit.add(pr.Factor(("gain", "flux"), jnp.zeros(2), [[4.0, 4.0]], [4.4], 0.0))
+assert both.flat().all()
+assert both.marginalize(("gain",)).constant < jnp.inf
+assert both.marginalize(()).constant == jnp.inf
+
+# With the prior they can, and the evidence is finite.
+posterior, log_evidence = prior.given(both)
+assert jnp.isfinite(log_evidence)
+assert posterior.mean[2] == 0.5
+flux = posterior.select(("flux",))
+assert abs(flux.root[0, 0]) < 0.25
+```
+
+`marginalize` integrates over the coordinates it drops, with uniform weight, and
+keeps the constant right. An integral over a flat direction diverges, and its
+constant is infinite. `Factor.from_information` builds a factor from a value, a
+gradient and an information matrix, which may be singular.
+
+These types hold one belief or one likelihood, without a batch: map them with
+`jax.vmap`. They are meant for 64-bit arrays.
+
+`priorities.testing.check_law(law, key)` checks that a law draws what it scores: over
+its draws the scores average zero, and their covariance equals the information.
+`check_scores` does the same for a draw function, a log density and an information
+matrix. For a discrete law both also sum over the outcomes, with no Monte Carlo error.
+
 ## Conventions
 
 - **Shapes.** A value has shape `sample + batch + event`, where `batch` is
@@ -130,10 +180,10 @@ code; pin the absolute scale of `log_prob` against one separately.
 
 ## Scope
 
-The package stays small on purpose. It holds distributions and the three functions
-above. Samplers, inference, parameter trees, bijector objects and
+The package stays small on purpose. It holds distributions with the three functions
+above, and Gaussian beliefs and likelihoods. Samplers, inference, parameter trees, bijector objects and
 domain-specific priors belong to the packages that use it. A test holds the
-source to its line budget and to `jax` and `equinox` as the only runtime
+distributions to a line budget and the package to `jax` and `equinox` as the only runtime
 dependencies.
 
 ## Installation
