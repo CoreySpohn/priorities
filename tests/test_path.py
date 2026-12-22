@@ -8,13 +8,15 @@ import pytest
 from hwoutils.constants import yr2s
 from numpy.testing import assert_allclose, assert_array_equal
 
-from priorities import Process
+from priorities import Gaussian, Process
 
 pytestmark = pytest.mark.float64_only(reason="binary64 window boundaries")
 LATE = 10 * yr2s
 EPS = np.finfo(float).eps
+TICK = 2.0**-27
 
 
+@pytest.mark.medium(reason="compare separate and batched trees across mode counts")
 def test_insertion():
     """Fails if a visit is keyed by order or the path rounds to whole seconds.
 
@@ -27,40 +29,41 @@ def test_insertion():
         [
             [-1.2, 0.0, 0.3],
             [0.1, 0.115, 0.25],
+            [1.2e-14, 0.2 * TICK, 1.6 * TICK],
             [LATE, LATE + tick, LATE + 3 * tick],
             [LATE + 0.1, LATE + 0.2, LATE + 10.0],
         ]
     )
-    a, b, c = spans.T
-    windows = jnp.stack(
-        [jnp.stack([a, b], 1), jnp.stack([b, c], 1), jnp.stack([a, c], 1)]
-    )
+    windows = jnp.stack([spans[:, :2], spans[:, 1:], spans[:, ::2]])
+    a, b, c = jnp.rint(spans.T / TICK) * TICK
     original = windows.reshape(-1, 2)
     inserted = jnp.insert(original, 2, jnp.array([0.3, 1.5]), axis=0)
 
     def read(key, edges):
         return process.path(key).window(*edges)
 
-    def many(key, edges):
-        return jax.vmap(read, (None, 0))(key, edges)
+    def many(p, key, edges):
+        return jax.vmap(p.path(key).window)(*edges.T)
 
+    prefix = Process(process.names[:2], process.sigma[:2], process.tau_s[:2])
     for batch in (many, eqx.filter_jit(many)):
-        values = batch(key, original)
-        more = batch(key, inserted)
+        values = batch(process, key, original)
+        more = batch(process, key, inserted)
         assert_array_equal(values, np.delete(more, 2, axis=0))
+        assert_array_equal(values[:, :2], batch(prefix, key, original))
         first, second, whole = values.reshape(3, len(spans), -1)
         combined = (
             first * ((b - a) / (c - a))[:, None] + second * ((c - b) / (c - a))[:, None]
         )
         assert_allclose(whole, combined, atol=128 * EPS, rtol=0)
         assert_array_equal(values[:, 2], values[0, 2])
-        assert first[2, 0] != second[2, 0]
+        assert first[3, 0] != second[3, 0]
     compiled = eqx.filter_jit(read)
     for fn in (read, compiled):
-        before = fn(key, original[2])
+        before = fn(key, original[3])
         fn(key, inserted[2])
-        assert_array_equal(before, fn(key, original[2]))
-        assert_allclose(before, values[2], atol=128 * EPS, rtol=0)
+        assert_array_equal(before, fn(key, original[3]))
+        assert_allclose(before, values[3], atol=128 * EPS, rtol=0)
 
 
 @pytest.mark.medium(reason="sample covariance across short and long time scales")
@@ -70,7 +73,7 @@ def test_path_law():
     Whiten by the joint step covariance so nearby windows test even a tiny
     increment. With 2000 draws, a diagonal error of 16 percent is five
     standard errors. Six standard errors give a family risk below 1e-5
-    (normal approximation for 44 distinct tests).
+    (normal approximation for both starts). Include the final instant.
     """
     process = Process(("fast", "slow"), [0.8, 2.0], [0.1, yr2s])
     windows = np.array(
@@ -81,26 +84,36 @@ def test_path_law():
             [LATE + 0.25, LATE + 1.5],
         ]
     )
-    state = process.stationary()
-    previous = 0.0
-    for i, (start, stop) in enumerate(windows):
-        state = process.advance(state, start - previous, stop - start, str(i))
-        previous = stop
-    root = np.asarray(state.root[2:])
-    # QR on the root avoids squaring the condition of the close pair.
-    triangle = np.linalg.qr(root.T, mode="r").T
+    windows = np.rint(windows / TICK) * TICK
+    known = Gaussian(process.names, [1.5, -0.5], jnp.zeros((2, 0)))
+    times = np.vstack([[0.0, 0.0], [windows[-1, 1]] * 2, windows])
 
     def draw(key, times):
-        return jax.vmap(process.path(key).window)(*times.T).ravel()
+        samples = jax.vmap(process.path(key).window)(*times.T)
+
+        # Subtract the actual initial value and put the known one in its place.
+        def shift(a, b):
+            _, displacement = process.coast(known.mean - samples[0], a)
+            return process.coast(displacement, b - a)[0]
+
+        values = samples[1:]
+        return values.ravel(), (values + jax.vmap(shift)(*times[1:].T)).ravel()
 
     n = 2000
     keys = jax.random.split(jax.random.key(0), n)
-    draws = eqx.filter_jit(jax.vmap(draw, (0, None)))(keys, jnp.asarray(windows))
-    white = np.linalg.solve(triangle, draws.T)
-    identity = np.eye(len(triangle))
-    error = (white @ white.T / n - identity) / np.sqrt((1 + identity) / n)
-    assert np.max(abs(white.mean(axis=1))) < 6 / np.sqrt(n)
-    assert np.max(abs(error)) < 6
+    draws = eqx.filter_jit(jax.vmap(draw, (0, None)))(keys, jnp.asarray(times))
+    for state, samples in zip((process.stationary(), known), draws, strict=True):
+        previous = 0.0
+        for i, (start, stop) in enumerate(windows):
+            state = process.advance(state, start - previous, stop - start, str(i))
+            previous = stop
+        # QR on the root avoids squaring the condition of the close pair.
+        triangle = np.linalg.qr(np.asarray(state.root.T), mode="r").T
+        white = np.linalg.solve(triangle, (samples - state.mean).T)
+        identity = np.eye(len(triangle))
+        error = (white @ white.T / n - identity) / np.sqrt((1 + identity) / n)
+        assert np.max(abs(white.mean(axis=1))) < 6 / np.sqrt(n)
+        assert np.max(abs(error)) < 6
 
 
 def test_path_parameters():
@@ -132,9 +145,38 @@ def test_path_parameters():
         assert_allclose(actual, diff, atol=1e-8, rtol=1e-8)
 
 
+def test_window_edges():
+    """Fails if an edge derivative omits the entering or leaving area.
+
+    The difference uses 128 ticks on either side. At unit variance the
+    rms change over that distance is sqrt(2 * step / tau). Allow six
+    times that in the endpoint value, divided by the window duration.
+    """
+    path = Process(("a",), [1.0], [10.0]).path(jax.random.key(0))
+
+    def read(edges):
+        return path.window(*edges)[0]
+
+    edges = jnp.array([[5.0, 15.0], [-3.0, 7.0]])
+    step = 128 * TICK
+    delta = step * jnp.eye(2)
+    batch = eqx.filter_jit(jax.vmap(read))
+    upper = batch((edges[:, None] + delta).reshape(-1, 2))
+    lower = batch((edges[:, None] - delta).reshape(-1, 2))
+    diff = (upper - lower).reshape(-1, 2) / (2 * step)
+    tol = 6 * np.sqrt(2 * step / 10) / 10
+    grad = jax.grad(read)
+    for fn in (grad, eqx.filter_jit(grad)):
+        assert_allclose(fn(edges[0]), diff[0], atol=tol, rtol=0)
+    for fn in (grad, jax.jacfwd(read)):
+        assert_allclose(eqx.filter_jit(jax.vmap(fn))(edges), diff, atol=tol, rtol=0)
+
+
 def test_window_bounds():
     """Fails if times beyond the tree extrapolate its last cell."""
     path = Process(("a",), [1.0], [1.0]).path(jax.random.key(0))
-    for start, stop in [(0.0, 2.0**33), (2.0**-100, 1.0), (1.0, 1.0)]:
-        with pytest.raises(eqx.EquinoxRuntimeError, match="grid|positive"):
+    for start, stop in [(0.0, 2.0**33), (1.0, 0.0)]:
+        with pytest.raises(eqx.EquinoxRuntimeError, match=r"grid|nonnegative"):
             path.window(start, stop)
+    assert_array_equal(path.window(0.0, 0.0), path.window(2.0**-100, 0.4 * TICK))
+    assert_array_equal(path.window(0.0, TICK), path.window(1.2e-14, 0.6 * TICK))

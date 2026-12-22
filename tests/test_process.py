@@ -127,7 +127,8 @@ def test_limits():
         fixed = Gaussian(NAMES, value, jnp.zeros((2, 0)))
         step = p.advance(fixed, 0.0, duration, "w")
         joint = p.advance(p.stationary(), 0.0, duration, "w")
-        return step, covariance(joint), p.spread(duration), p.coast(value, duration)
+        spread = p.spread(p.stationary(), duration)
+        return step, covariance(joint), spread, p.coast(value, duration)
 
     for i, (step, stationary, spread, motion) in executions(moments, durations, times):
         assert_allclose(jnp.concatenate(motion[::-1]), step.mean, rtol=4 * EPS, atol=0)
@@ -166,6 +167,49 @@ def test_limits():
         assert_array_equal(spread, jnp.diag(jnp.diag(spread)))
 
 
+def test_spread():
+    """Fails if a decaying start or its cross terms are omitted.
+
+    Integrate half the expected outer product of the difference at two
+    uniform times. By symmetry only the lower triangle is needed. Use
+    96 points per axis to resolve the boundary layer at 100 memories.
+    The relative tolerance allows for quadrature and summation error.
+    """
+    sigma = np.array([1.0, 0.7])
+    cases = [(k, t, 1.5) for k in (0, 3, 10) for t in (0.01, 1.0, 100.0)]
+    cases += [(3, 1.0, 1e16), (10, 100.0, 1e18), (0, 1e-16, 1.5)]
+    offsets, durations, memories = np.array(cases).T
+    # The last three starts also carry a shared uncertain displacement.
+    amplitudes = np.array([0.0] * 9 + [1.0] * 3)
+
+    def spread(k, duration, memory, amplitude):
+        process = Process(NAMES, sigma, jnp.array([1.0, memory]))
+        start = Gaussian(
+            ("b", "scale", "a"),
+            jnp.array([-sigma[1] * k, 5.0, k]),
+            amplitude * jnp.array([[0.4], [1.0], [0.6]]),
+        )
+        return process.spread(start, duration)
+
+    nodes, weights = np.polynomial.legendre.leggauss(96)
+    x, weights = (nodes + 1) / 2, weights / 2
+    area = (weights * x)[:, None] * weights
+    for i, root in executions(spread, offsets, durations, memories, amplitudes):
+        k, duration, memory = cases[i]
+        t = x[:, None, None] * (duration / np.array([1.0, memory]))
+        s = t * x[None, :, None]
+        change = np.expm1(s - t)
+        response = (np.exp(-s) * change).reshape(-1, 2)
+        mean = k * sigma * [1, -1]
+        extra = amplitudes[i] * np.array([0.6, 0.4])
+        moment = np.outer(mean, mean) + np.outer(extra, extra)
+        noise = -np.expm1(2 * (s - t)) - change**2 * np.expm1(-2 * s)
+        expected = moment * (response.T @ (area.reshape(-1, 1) * response))
+        expected += np.diag(sigma**2 * (area.ravel() @ noise.reshape(-1, 2)))
+        assert root.shape == (2, 2)
+        assert_allclose(root @ root.T, expected, rtol=2e-12, atol=0)
+
+
 def test_derivatives():
     """Fails if a zero gap poisons reverse mode or a fitted scale is frozen.
 
@@ -175,23 +219,27 @@ def test_derivatives():
     """
 
     def outputs(params):
-        p = Process(NAMES, params[:2], jnp.exp(params[2:]))
+        p = Process(NAMES, params[:2], jnp.exp(params[2:4]))
         base = p.stationary()
-        shifted = p.kick(base, Gaussian(("a",), [1.0], [[0.2]]))
+        shifted = p.kick(base, Gaussian(NAMES, params[4:6], params[:2, None]))
         early = p.advance(shifted, 0.0, 1.0, "early")
         late = p.advance(early, 2.0, 0.25, "late")
         return jnp.concatenate(
             [
                 late.mean,
                 late.root.ravel(),
-                p.spread(1.0).ravel(),
+                p.spread(shifted, params[6]).ravel(),
                 *p.coast(jnp.ones(2), 1.0),
-                p.spread(0.0).ravel(),
+                p.spread(shifted, 0.0).ravel(),
             ]
         )
 
-    params = jnp.array([[1.0, 0.5, 0.0, 1.5], [0.2, 0.1, -4.0, 20.0]])
-    directions = jnp.array([[0.2, -0.4, 0.7, 1.0], [-1.0, 0.3, -0.2, 0.6]])
+    params = jnp.array(
+        [[1.0, 0.5, 0.0, 1.5, 1.0, -2.0, 1.0], [0.2, 0.1, -4.0, 20.0, -0.2, 0.4, 0.5]]
+    )
+    directions = jnp.array(
+        [[0.2, -0.4, 0.7, 1.0, 0.2, -0.3, 0.5], [-1.0, 0.3, -0.2, 0.6, 0.4, 0.1, -0.2]]
+    )
 
     def products(x, v):
         y, forward = jax.jvp(outputs, (x,), (v,))
@@ -206,12 +254,34 @@ def test_derivatives():
         assert_allclose(reverse, weights @ diff, atol=1e-8, rtol=1e-8)
 
 
+def test_singular_spread():
+    """Fails if zero scatter or exactly tied decays poison a gradient."""
+
+    def power(k, duration, tau):
+        process = Process(NAMES, jnp.zeros(2), jnp.full(2, tau))
+        start = Gaussian(NAMES, k * jnp.array([1.0, -2.0]), jnp.zeros((2, 0)))
+        root = process.spread(start, duration)
+        return jnp.sum(root @ root.T)
+
+    # Equal memories give one common decay of amplitude -k in the sum.
+    for i, (value, slope) in executions(
+        jax.value_and_grad(power),
+        [0.0, 2.0, 2.0, 2.0],
+        [1.0, 0.0, 1.0, 1.0],
+        [1.0, 1.0, np.inf, 1.0],
+    ):
+        expected = 4 * (-np.expm1(-2) / 2 - np.expm1(-1) ** 2) if i == 3 else 0.0
+        assert_allclose([value, slope], expected, rtol=100 * EPS, atol=0)
+
+
 def test_invalid_coordinates():
     """Fails if a kick silently moves a calibration or a label aliases a visit."""
     p = Process(NAMES, [1.0, 1.0], [1.0, 2.0])
     belief = Gaussian(("cal", *NAMES), jnp.zeros(3), jnp.eye(3))
     with pytest.raises(ValueError, match="unknown"):
         p.kick(belief, Gaussian(("cal",), [1.0], [[1.0]]))
+    with pytest.raises(ValueError, match="unknown"):
+        p.spread(belief.select(("a",)), 1.0)
     first = p.advance(belief, 0.0, 1.0, "visit")
     with pytest.raises(ValueError, match="unique"):
         p.advance(first, 0.0, 1.0, "visit")

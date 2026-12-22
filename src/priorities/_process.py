@@ -6,9 +6,10 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array, random
+from jax.scipy.linalg import solve_triangular
 
 from priorities._distribution import as_float
-from priorities._gaussian import Gaussian, _check_names, _positions
+from priorities._gaussian import Gaussian, _check_names, _flat_directions, _positions
 
 
 def _seconds(value, *, signed=False):
@@ -82,6 +83,10 @@ class Process(eqx.Module):
         is named ``label:mode``. All other rows, including past means, keep
         their correlations. With zero duration the new means equal the end
         state. Use ``select`` to drop unwanted coordinates between visits.
+
+        At exactly zero gap the gap noise root has zero derivative in
+        ``gap_s`` by convention. Its right slope is infinite, so autodiff
+        misses the initial growth of its variance. The mean still decays.
         """
         gap = _seconds(gap_s) / self.tau_s
         u = _seconds(duration_s) / self.tau_s
@@ -128,31 +133,56 @@ class Process(eqx.Module):
             jnp.hstack([belief.root, extra.at[rows].set(event.root)]),
         )
 
-    def spread(self, duration_s: Array) -> Array:
-        """Return the square root of stationary scatter about the window mean.
+    def spread(self, start: Gaussian, duration_s: Array) -> Array:
+        """Return an (M, M) root of expected scatter about the window mean.
 
-        Its product with its transpose plus the covariance of the window mean
-        equals the stationary covariance. This expectation averages over the
-        starting state as well as the motion inside the window.
+        ``start`` must cover all process modes and be predicted before using
+        the window's data. The expansion point must stay independent of
+        those data. A known displacement contributes through its decay,
+        even when the initial covariance is zero.
         """
+        modes = _positions(start.names, self.names)
+        mean, root = start.mean[modes], start.root[modes]
         u = _seconds(duration_s) / self.tau_s
-        x = jnp.where(u < 0.5, u, 0.0)
-        large = jnp.where(u < 0.5, 1.0, u)
-        coeff = [2 * (-1) ** (n - 1) / math.factorial(n) for n in range(18, 2, -1)]
-        series = x * jnp.polyval(jnp.asarray(coeff), x)
-        closed = 1 - 2 * (1 + jnp.expm1(-large) / large) / large
-        return jnp.diag(self.sigma * _root(jnp.where(u < 0.5, series, closed)))
+        decay, weight, variance = _bridge(u)
+        loss = -jnp.expm1(-u)
+        f = (1 + decay) * weight
+        # The time covariance of two decays is f(a+b) - f(a)*f(b).
+        # Factor out both losses. The bridge series gives the remainder
+        # g(u) = 1/loss - 1/u - 1/2 even if just one u is small.
+        g = variance / (4 * weight)
+        total = u[:, None] + u
+        remainder = (g[:, None] + g) / jnp.where(total == 0, 1.0, total)
+        h = jnp.outer(loss, loss) * remainder
+
+        # Stationary scatter is 1 - 2*(1-f)/u. Replace its starting
+        # second moment by the actual one, keeping the independent noise.
+        stationary = loss * (0.5 + g) - 2 * f * g
+        noise = self.sigma**2 * (stationary - jnp.diag(h))
+        scatter = h * (jnp.outer(mean, mean) + root @ root.T) + jnp.diag(noise)
+
+        # Fill null directions only for the solve, so tied and constant
+        # modes have a finite derivative and acquire no extra variance.
+        scale = _root(jnp.diag(scatter))
+        scale = jnp.where(scale == 0, 1.0, scale)
+        corr = scatter / jnp.outer(scale, scale)
+        flat, _ = _flat_directions(corr)
+        factor = jnp.linalg.cholesky(corr + flat @ flat.T)
+        return scale[:, None] * solve_triangular(factor, corr, lower=True).T
 
     def path(self, key: Array) -> "Path":
-        """Draw one stationary history, shared by all reads of this key."""
+        """Draw one stationary history. Reserve a fresh key for this path.
+
+        Appending modes preserves the existing draws. Reordering modes
+        changes which draw belongs to each name.
+        """
         return Path(self, key)
 
 
-# The final grid includes every binary64 time of magnitude at least
-# 2**-43 seconds within the span.
 _RADIUS_S = 2.0**32
-_DEPTH = 128
-_TICK_S = 2 * _RADIUS_S / 2**_DEPTH
+_DEPTH = 60
+_RADIUS = 2 ** (_DEPTH - 1)
+_TICK_S = _RADIUS_S / _RADIUS
 
 
 class Path(eqx.Module):
@@ -167,26 +197,26 @@ class Path(eqx.Module):
     key: Array
 
     def window(self, start_s: Array, stop_s: Array) -> Array:
-        """Average each mode over a positive interval in seconds from the epoch.
+        """Average each mode between two times in seconds from the epoch.
 
-        Endpoints must lie on the 2**-95 second grid. No interpolation is used.
-        Overlapping windows read the same cells and hence the same history.
+        Edges round to the nearest 2**-27 seconds (about 7.45 ns). Coincident
+        edges return the value there. For a positive rounded duration, time
+        derivatives are those of the continuous average at the rounded edges.
         """
         edges = jnp.stack(
             [_seconds(start_s, signed=True), _seconds(stop_s, signed=True)]
         )
-        ticks = edges / _TICK_S
-        invalid = (jnp.abs(edges) > _RADIUS_S) | (ticks != jnp.floor(ticks))
-        edges = eqx.error_if(edges, invalid, "time outside the path grid")
-        start, stop = eqx.error_if(
-            edges, edges[0] >= edges[1], "window must be positive"
+        edges = eqx.error_if(
+            edges, jnp.abs(edges) > _RADIUS_S, "time outside the path grid"
         )
+        edges = eqx.error_if(edges, edges[0] > edges[1], "window must be nonnegative")
+        start, stop = jnp.rint(edges / _TICK_S).astype(jnp.int64)
         size = len(self.process.names)
         widths = (2 * _RADIUS_S) * 0.5 ** jnp.arange(_DEPTH + 1)
         u = widths[:, None] / self.process.tau_s
         decay, weight, variance = _bridge(u)
         root_key, tree_key = random.split(self.key)
-        x, z, noise = random.normal(root_key, (3, size))
+        x, z, noise = random.normal(root_key, (size, 3)).T
         y = decay[0] * x + _root(-jnp.expm1(-2 * u[0])) * z
         mean = weight[0] * (x + y) + _root(variance[0]) * noise
 
@@ -204,9 +234,9 @@ class Path(eqx.Module):
         def descend(carry, level):
             is_start, key, lo, hi, left, right, avg, area = carry
             half, slope, w, gain, sd, diff_sd = level
-            mid = (lo + hi) / 2
+            mid = (lo + hi) // 2
             draw, first, second = random.split(key, 3)
-            z, noise = random.normal(draw, (2, size))
+            z, noise = random.normal(draw, (size, 2)).T
             prior = slope * (left + right)
             middle = prior + gain * (avg - w * (prior + (left + right) / 2)) + sd * z
             contrast = w * (left - right) / 2 + diff_sd * noise
@@ -237,17 +267,26 @@ class Path(eqx.Module):
             initial = (
                 is_start,
                 tree_key,
-                -_RADIUS_S,
-                _RADIUS_S,
+                -_RADIUS,
+                _RADIUS,
                 x,
                 y,
                 mean,
                 jnp.zeros_like(x),
             )
-            return jax.lax.scan(descend, initial, levels)[0][-1]
+            leaf, _ = jax.lax.scan(descend, initial, levels)
+            _, _, lo, _, left, right, _, area = leaf
+            edge = jnp.where(is_start, start, stop)
+            return area, jnp.where(edge == lo, left, right)
 
-        areas = jax.vmap(boundary)(jnp.array([True, False]))
-        whole = (start == -_RADIUS_S) & (stop == _RADIUS_S)
-        average = jnp.where(whole, mean, areas.sum(0) / (stop - start))
+        areas, (first, last) = jax.vmap(boundary)(jnp.array([True, False]))
+        whole = (start == -_RADIUS) & (stop == _RADIUS)
+        area = jnp.where(whole, 2 * _RADIUS_S * mean, areas.sum(0))
+        # Moving an edge adds or removes a strip at its endpoint value.
+        da, db = edges - jax.lax.stop_gradient(edges)
+        area = area + (last * db - first * da)
+        duration = (stop - start) * _TICK_S + (db - da)
+        average = area / jnp.where(start == stop, 1.0, duration)
+        average = jnp.where(start == stop, first, average)
         # A constant should be identical even across different summation orders.
         return self.process.sigma * jnp.where(jnp.isinf(self.process.tau_s), x, average)
