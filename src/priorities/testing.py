@@ -17,6 +17,7 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils import linalg
 from jax import Array
 from jax.flatten_util import ravel_pytree
 from jax.scipy.special import betainc, ndtri
@@ -432,7 +433,7 @@ def _unit_information(information):
     """
     diagonal = jnp.diagonal(information)
     scale = jnp.sqrt(jnp.where(diagonal > 0, diagonal, 1.0))
-    values, vectors = jnp.linalg.eigh(information / scale[:, None] / scale)
+    values, vectors = linalg.eigh(information / scale[:, None] / scale)
     assert bool(jnp.all(values >= -NO_INFORMATION_TOL)), (
         f"information is not positive semidefinite: eigenvalues {values} at unit "
         "diagonal"
