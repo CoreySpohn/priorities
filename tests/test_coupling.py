@@ -457,9 +457,10 @@ def test_a_coupled_and_an_uncoupled_group():
         data = tuple(case["data"] for case in cases)
         scored = law.given(data, tuple(case["status"] for case in cases))
         solved = scored.solve(tuple(case["data"][..., None] for case in cases))
-        return scored.log_prob, scored.belief, solved, scored.error
+        return scored, solved
 
-    log_prob, belief, solved, error = score(cases)
+    both, solved = score(cases)
+    log_prob, belief, error = both.log_prob, both.belief, both.error
     tol = 1e-8
     np.testing.assert_allclose(log_prob, wanted, atol=tol + error, rtol=0)
     width = np.sqrt(np.diag(prior - gain @ cross.T))
@@ -470,6 +471,12 @@ def test_a_coupled_and_an_uncoupled_group():
         (prior - gain @ cross.T) / np.outer(width, width),
         atol=tol,
     )
+    uneven = [
+        jnp.ones((*case["data"].shape, n))
+        for case, n in zip(cases, (3, 5), strict=True)
+    ]
+    with pytest.raises(ValueError, match="with one n"):
+        both.solve(uneven)
     data = np.concatenate([case["data"].ravel() for case in cases])
     due = np.linalg.solve(inner, data[good])
     found = np.concatenate([np.ravel(x) for x in solved])[good]

@@ -469,7 +469,7 @@ class SetLaw(AbstractLaw):
         if jnp.shape(data) != shape:
             raise ValueError(f"data have shape {jnp.shape(data)}, and the law {shape}")
         words = jnp.broadcast_to(_as_words(status), shape)
-        return _score((self,), (data,), (words,), single=True)
+        return _score((self,), (data,), (words,))
 
     def _whiten(self, data, words, read):
         """Return what these exposures say about the unknowns, for ``_score``.
@@ -502,7 +502,7 @@ class SetLaw(AbstractLaw):
         return pixels, rows, miss, used, reason, broken
 
 
-def _score(laws, data, words, *, single) -> "Scored":
+def _score(laws, data, words) -> "Scored":
     """Score one set of data for each law, over the one belief that they all have.
 
     Given the unknowns of the belief the sets are independent, so their whitened rows
@@ -514,23 +514,17 @@ def _score(laws, data, words, *, single) -> "Scored":
     at = jnp.array(read, dtype=jnp.int32)
     parts = [law._whiten(d, w, at) for law, d, w in zip(laws, data, words, strict=True)]
     pixels, rows, misses, used, reasons, broken = zip(*parts, strict=True)
-    sizes = [math.prod(each.shape[:3]) for each in rows]
-    flat = [r.reshape(size, len(read)) for r, size in zip(rows, sizes, strict=True)]
     factor = Factor(
         [belief.names[i] for i in read],
         jnp.zeros(len(read), laws[0].mean.dtype),
-        jnp.concatenate(flat),
+        _in_rows(rows),
         jnp.concatenate(misses),
         reduce(add, [root.constant for root in pixels]),
     )
     after, log_prob, learned = belief._condition(factor)
-    *columns, turn = jnp.split(learned, _ends(sizes))
-    columns = tuple(
-        column.reshape(*each.shape[:3], -1)
-        for column, each in zip(columns, rows, strict=True)
-    )
+    columns, turn = _in_stacks(learned, [each.shape[:3] for each in rows])
     coupled = tuple(law.noise.kernel is not None for law in laws)
-    solve = _Solve(pixels, columns, turn, coupled, single)
+    solve = _Solve(pixels, columns, turn, coupled)
     error = jnp.zeros_like(log_prob)
     inaccurate = 0
     if any(coupled):
@@ -584,9 +578,17 @@ def _check(laws, solve, used, miss):
     return -0.5 * reduce(add, map(jnp.vdot, solved, rest)), left + error
 
 
-def _ends(sizes) -> list[int]:
-    """Return where each of several blocks of these sizes ends."""
-    return list(accumulate(sizes))
+def _in_rows(stacks):
+    """Return stacks ``(E, ny, nx, n)`` as one matrix, a row per pixel."""
+    flat = [x.reshape(math.prod(x.shape[:3]), x.shape[3]) for x in stacks]
+    return jnp.concatenate(flat)
+
+
+def _in_stacks(rows, shapes):
+    """Undo ``_in_rows`` for these ``(E, ny, nx)``, and return the rows left over."""
+    *parts, rest = jnp.split(rows, list(accumulate(map(math.prod, shapes))))
+    pairs = zip(parts, shapes, strict=True)
+    return tuple(x.reshape(*shape, rows.shape[-1]) for x, shape in pairs), rest
 
 
 def _dot(columns, images):
@@ -605,7 +607,6 @@ class _Solve(eqx.Module):
     learned: tuple
     turn: Array
     coupled: tuple[bool, ...] = eqx.field(static=True)
-    single: bool = eqx.field(static=True)  # one set, whose images are not in a tuple
 
     def _apply(self, images):
         """Apply the inverse to one stack of images for each set."""
@@ -626,42 +627,22 @@ class _Solve(eqx.Module):
             for x, columns in zip(white, self.learned, strict=True)
         ]
 
-    def _one(self, x):
-        return self._apply((x,))[0]
-
-    def _flat(self, x):
-        """Apply the inverse to the pixels of all sets in one row, ``(pixels, n)``."""
+    def __call__(self, images):
         shapes = [p.good.shape for p in self.pixels]
-        parts = jnp.split(x, _ends(map(math.prod, shapes))[:-1])
-        images = [
-            part.reshape(*shape, x.shape[-1])
-            for part, shape in zip(parts, shapes, strict=True)
-        ]
-        return jnp.concatenate(
-            [y.reshape(-1, x.shape[-1]) for y in self._apply(images)]
-        )
-
-    def __call__(self, x):
-        images = (x,) if self.single else tuple(x)
-        shapes = [p.good.shape for p in self.pixels]
-        if [jnp.shape(each)[:-1] for each in images] != shapes:
-            got = [jnp.shape(each) for each in images]
-            raise ValueError(f"expected images of shapes {shapes} + (n,), got {got}")
-        # Pixels that are coupled need many passes over every image.
+        got = [jnp.shape(x) for x in images]
+        if [shape[:-1] for shape in got] != shapes or len({s[-1] for s in got}) > 1:
+            raise ValueError(
+                f"expected images of shapes {shapes} + (n,) with one n, got {got}"
+            )
         if not any(self.coupled):
-            return self._one(x) if self.single else self._apply(images)
-        size = sum(map(math.prod, shapes))
-        if self.single:
-            return in_batches(self._one, x, size)
-        n = images[0].shape[-1]
-        flat = jnp.concatenate([each.reshape(-1, n) for each in images])
-        parts = jnp.split(
-            in_batches(self._flat, flat, size),
-            _ends(map(math.prod, shapes))[:-1],
-        )
-        return tuple(
-            part.reshape(*shape, n) for part, shape in zip(parts, shapes, strict=True)
-        )
+            return self._apply(images)
+
+        # Pixels that are coupled need many passes over every image.
+        def apply(rows):
+            return _in_rows(self._apply(_in_stacks(rows, shapes)[0]))
+
+        rows = _in_rows(images)
+        return _in_stacks(in_batches(apply, rows, len(rows)), shapes)[0]
 
 
 class Scored(eqx.Module):
@@ -705,7 +686,9 @@ class Scored(eqx.Module):
         Returns:
             Images of the same shapes, zero at pixels that are not data.
         """
-        return self._solve(x)
+        several = isinstance(x, tuple | list)
+        solved = self._solve(x if several else (x,))
+        return solved if several else solved[0]
 
 
 class GroupedLaw(AbstractLaw):
@@ -808,4 +791,4 @@ class GroupedLaw(AbstractLaw):
             jnp.broadcast_to(_as_words(each), shape)
             for each, shape in zip(status, shapes, strict=True)
         ]
-        return _score(self._laws(), data, words, single=False)
+        return _score(self._laws(), data, words)
