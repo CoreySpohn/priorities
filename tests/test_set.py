@@ -276,13 +276,13 @@ def test_invalid_input_has_a_status(fault, score, word):
         assert jnp.isfinite(got) and status == 0
 
 
-@pytest.mark.parametrize("lost", [np.nan, np.inf, 0.0])
+@pytest.mark.parametrize("lost", [np.nan, np.inf, -5.0])
 def test_discarded_entries_leave_derivatives_alone(lost):
     """A pixel without a prediction adds nothing to a derivative of another pixel.
 
-    One gain has mean and width ``t``, and the kept pixel responds to it by 1, with unit
-    noise and a unit image. So its center is ``t``, its variance is ``2 + t**2``, and
-    its solve is the inverse of that.
+    One gain has mean and width ``t``, and the kept pixel responds to it by 1. Its noise
+    variance and its image are ``t`` too. So its center is ``t``, its variance is
+    ``t + 2 t**2``, and its solve is the inverse of that.
 
     Fails if a response, an image or a variance is masked after the product or the root.
     """
@@ -290,11 +290,13 @@ def test_discarded_entries_leave_derivatives_alone(lost):
 
     def outputs(t):
         entries = jnp.array([[[1.0, lost]]])
+        # The shift itself has a finite derivative, whatever the lost entry holds.
+        moved = t + entries - 1.0
         law = SetLaw(
             0 * status,
             status,
-            GridNoise(entries * t**0, 0 * entries),
-            entries * t**0,
+            GridNoise(moved, jnp.zeros((1, 1, 2))),
+            moved,
             entries[..., None],
             Gaussian(("gain",), t[None], t[None, None]),
             ((0,),),
@@ -309,7 +311,7 @@ def test_discarded_entries_leave_derivatives_alone(lost):
             way(jax.grad(lambda t, i=i: outputs(t)[i]))(jnp.array(1.0))
             for i in range(4)
         ]
-        np.testing.assert_allclose(slopes[:3], [1.0, 2.0, -2 / 9], CLOSE)
+        np.testing.assert_allclose(slopes[:3], [1.0, 5.0, -5 / 9], CLOSE)
         assert jnp.isfinite(slopes[3])
 
 
