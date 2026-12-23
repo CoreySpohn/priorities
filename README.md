@@ -283,7 +283,8 @@ pip install priorities
 
 A real detector links its pixels. Part of the charge of a pixel is read in its neighbors,
 which is the `kernel` of `GridNoise`. Whole rows and columns share an offset in every
-read, which `ReadOffsets` holds together with one that alternates from column to column.
+read, which `ReadOffsets` holds together with one that alternates from column to column
+and, with `level`, one that the whole frame shares.
 Leaving out either makes errors look too small.
 
 ```python

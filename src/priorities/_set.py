@@ -62,8 +62,9 @@ class ReadOffsets(eqx.Module):
     """Offsets that whole lines of pixels share, added when a detector is read.
 
     In every integration each row has one offset, each column has one, and one more
-    alternates in sign from column to column, positive at column 0. All are independent
-    and normal, with mean zero. Rows are along the last axis of an image.
+    alternates in sign from column to column, positive at column 0. With ``level`` one
+    more is the same in every pixel. All are independent and normal, with mean zero.
+    Rows are along the last axis of an image.
 
     What a score costs grows as the square of the number of integrations. Integrations
     that enter every pixel with the same weights need only one set of offsets, with the
@@ -83,12 +84,19 @@ class ReadOffsets(eqx.Module):
         alternating: The same for the alternating offset.
         weights: Share of each integration in every recorded pixel, shape
             ``(E, I, ny, nx)``. None if an exposure is a single integration.
+        level: Standard deviation of the offset that all pixels of an integration
+            share, shape ``(E,)``. None for no such offset, which costs less.
     """
 
     row: Array = eqx.field(converter=as_float)
     column: Array = eqx.field(converter=as_float)
     alternating: Array = eqx.field(converter=as_float)
     weights: Array | None = eqx.field(default=None, converter=_optional)
+    level: Array | None = eqx.field(default=None, converter=_optional)
+
+    def count(self, frame: tuple[int, int]) -> int:
+        """Return the number of offsets of one integration of a frame ``(ny, nx)``."""
+        return sum(frame) + 1 + (self.level is not None)
 
     @property
     def integrations(self) -> int:
@@ -99,9 +107,9 @@ class ReadOffsets(eqx.Module):
         """Return the images of some offsets, in units of their standard deviations.
 
         Args:
-            values: Values, shape ``(E, I * (ny + nx + 1), n)`` or any other that has
+            values: Values, shape ``(E, I * count(frame), n)`` or any other that has
                 the same order. Each integration has its rows, then its columns, then
-                the alternating one.
+                the alternating one, then the level if there is one.
             frame: Shape ``(ny, nx)`` of an exposure.
 
         Returns:
@@ -109,12 +117,16 @@ class ReadOffsets(eqx.Module):
         """
         ny, nx = frame
         values = values.reshape(
-            len(self.row), self.integrations, ny + nx + 1, values.shape[-1]
+            len(self.row), self.integrations, self.count(frame), values.shape[-1]
         )
-        rows, columns, alternating = jnp.split(values, [ny, ny + nx], axis=2)
+        rows, columns, alternating, level = jnp.split(
+            values, [ny, ny + nx, ny + nx + 1], axis=2
+        )
         along = _times(self.row, rows)
         across = _times(self.column, columns)
         across = across + _times(self.alternating, alternating) * _signs(nx)[:, None]
+        if self.level is not None:
+            across = across + _times(self.level, level)
         if self.weights is None:
             return along[:, 0, :, None] + across[:, 0, None]
         weights = self.weights[..., None]
@@ -132,7 +144,7 @@ class ReadOffsets(eqx.Module):
             columns: Weights of the columns in each window, shape ``(m, nx)``.
 
         Returns:
-            Values of shape ``(E, I, ny + nx + 1, n, m)``, in the order of ``images``.
+            Values of shape ``(E, I, count, n, m)``, in the order of ``images``.
         """
         if rows is None:
             rows, columns = (jnp.ones((1, size)) for size in images.shape[1:3])
@@ -147,12 +159,16 @@ class ReadOffsets(eqx.Module):
             _times(self.column, across),
             _times(self.alternating, alternating),
         ]
+        if self.level is not None:
+            level = jnp.einsum("eixnm->einm", across)[:, :, None]
+            parts.append(_times(self.level, level))
         return jnp.concatenate(parts, axis=2)
 
     @property
     def variance(self) -> Array:
         """Variance of an offset in each exposure, before the weights, ``(E,)``."""
-        return self.row**2 + self.column**2 + self.alternating**2
+        total = self.row**2 + self.column**2 + self.alternating**2
+        return total if self.level is None else total + self.level**2
 
 
 def _times(widths, values):
@@ -324,8 +340,9 @@ class SetLaw(AbstractLaw):
             raise ValueError(f"response must be {shape} + (K,): {self.response.shape}")
         offsets = self.noise.offsets
         if offsets is not None:
-            for name in ("row", "column", "alternating"):
-                if getattr(offsets, name).shape != shape[:1]:
+            for name in ("row", "column", "alternating", "level"):
+                widths = getattr(offsets, name)
+                if widths is not None and widths.shape != shape[:1]:
                     raise ValueError(f"offsets.{name} needs one width per exposure")
             weights = offsets.weights
             if weights is not None and (
@@ -415,7 +432,8 @@ class SetLaw(AbstractLaw):
         if law.offsets is not None:
             noise, lines = jax.random.split(noise)
             frame = data.shape[1:]
-            shape = (len(data), law.offsets.integrations, sum(frame) + 1)
+            offsets = law.offsets
+            shape = (len(data), offsets.integrations, offsets.count(frame))
             values = normal(lines, shape)[..., None]
             data = data + law.offsets.images(values, frame)[..., 0]
         light = 0.0 if image is None else image * normal(single, image.shape[1:])
