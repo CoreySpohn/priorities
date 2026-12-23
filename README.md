@@ -223,8 +223,8 @@ The docstring of `check_scores` says what the test cannot see.
   event axis. The components of a `Mixture` are one distribution whose batch has a
   last axis of length `K`.
 - **Precision.** The output dtype is the promotion of the argument and the
-  parameters. A distribution built from Python numbers follows its argument, so it
-  serves float32 and float64 pipelines alike. Nothing is built at import:
+  parameters. A distribution built from Python numbers follows its argument.
+  Nothing is built at import:
   enable x64 before constructing a distribution, not before importing the package.
 - **Off the support.** `log_prob` is exactly `-inf` outside the support,
   with a zero gradient, and NaN for a NaN value.
