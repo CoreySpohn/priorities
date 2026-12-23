@@ -1,5 +1,6 @@
-"""How alike two windows of time are for something that forgets."""
+"""How alike two instants, or two windows of time, are for a value that forgets."""
 
+import math
 from collections.abc import Callable
 from itertools import pairwise
 
@@ -30,7 +31,63 @@ def _panels() -> list[tuple[float, float]]:
     ]
 
 
-_PANELS = _panels()
+PLACES, WEIGHTS = zip(*_panels(), strict=True)
+# (-1)**k / (k + 1)!, the series of fade, highest power first.
+_SERIES = [(-1) ** k / math.factorial(k + 1) for k in range(16, -1, -1)]
+
+
+def fade(z):
+    """Mean of ``exp(-y)`` for y between 0 and z."""
+    small = z < 0.5
+    safe = jnp.where(small, 1.0, z)
+    series = jnp.polyval(jnp.asarray(_SERIES), jnp.where(small, z, 0.0))
+    return jnp.where(small, series, -jnp.expm1(-safe) / safe)
+
+
+def fade_between(a, b):
+    """Mean of ``exp(-y)`` for y between a and b, in any order."""
+    # Both slopes are right where a equals b. With abs they would not be: its slope is
+    # one at zero.
+    low, high = jnp.minimum(a, b), jnp.maximum(a, b)
+    return jnp.exp(-low) * fade(high - low)
+
+
+def fade_twice(a, b):
+    """Integral of ``exp(-(u*a + v*b))`` over the triangle ``u + v < 1``."""
+    low, high = jnp.minimum(a, b), jnp.maximum(a, b)
+    small = high < 0.5
+    x, y = jnp.where(small, a, 0.0), jnp.where(small, b, 0.0)
+    total, sums, power = 0.5, 1.0, 1.0
+    for k in range(1, 17):
+        power = power * y
+        sums = sums * x + power
+        total = total + (-1) ** k * sums / math.factorial(k + 2)
+    safe = jnp.where(small, 1.0, high)
+    return jnp.where(small, total, (fade(low) - fade_between(low, high)) / safe)
+
+
+def correlation(lag_s: Array, tau_s: Array, settle_s: Array | None = None) -> Array:
+    """Return how alike a drifting value is to itself after a time.
+
+    The value is one mode of a :class:`~priorities.Process`: it forgets with the memory
+    ``tau_s``, and with ``settle_s`` it follows what forgets with that delay. Pass it to
+    :func:`window_correlation` for the averages over windows.
+
+    Args:
+        lag_s: Times between two instants, zero or more, in seconds.
+        tau_s: Memory in seconds, infinite for a constant.
+        settle_s: Settling time in seconds, or None for a value that follows at once.
+
+    Returns:
+        Correlations, shape ``(*tau_s.shape, *lag_s.shape)``.
+    """
+    lag, tau = as_float(lag_s), as_float(tau_s)
+    shape = tau.shape + (1,) * lag.ndim
+    b = lag / tau.reshape(shape)
+    if settle_s is None:
+        return jnp.exp(-b)
+    a = lag / as_float(settle_s).reshape(shape)
+    return jnp.exp(-a) + a * fade_between(a, b)
 
 
 def window_correlation(
@@ -43,6 +100,9 @@ def window_correlation(
     a value that forgets with one memory::
 
         window_correlation(lambda lag_s: jnp.exp(-lag_s / tau_s), start_s, stop_s)
+
+    For a value that also follows with a delay, pass :func:`correlation` with its
+    settling time, or ``Process.correlation``.
 
     **A product of two histories** has the product of their two functions, and its
     average is not the product of two averages. Light is quadratic in a field, and for
@@ -64,7 +124,7 @@ def window_correlation(
     first, second = a - c, b - d
     low, high = jnp.minimum(first, second), jnp.maximum(first, second)
     kinks = jnp.stack(jnp.broadcast_arrays(a - d, low, high, b - c))
-    places, weights = jnp.asarray(_PANELS, start.dtype).T
+    places, weights = jnp.asarray((PLACES, WEIGHTS), start.dtype)
     total = 0.0
     for sign, edges in ((1.0, kinks), (-1.0, -kinks[::-1])):
         edges = jnp.maximum(edges, 0.0)

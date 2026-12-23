@@ -39,9 +39,10 @@ def test_windows_of_any_length_and_place(tau_s):
     np.testing.assert_allclose(found, by_sum(tau_s, START, STOP), atol=2e-6)
 
 
-def test_a_history_has_these_window_means():
+@pytest.mark.parametrize("settle_s", (None, (700.0, 90.0)))
+def test_a_history_has_these_window_means(settle_s):
     """Fails if the average differs from the covariance that a drift carries on."""
-    drift = Process(("a", "b"), [1.0, 1.0], [700.0, jnp.inf])
+    drift = Process(("a", "b"), [1.0, 1.0], [700.0, jnp.inf], settle_s)
     belief, clock, places = drift.stationary(), 0.0, [0, 1, 2, 4]
     start, stop = (
         np.array([0.0, 1100.0, 2000.0, 1e5]),
@@ -49,7 +50,7 @@ def test_a_history_has_these_window_means():
     )
     for i, (t, u) in enumerate(zip(start, stop, strict=True)):
         belief, clock = drift.advance(belief, t - clock, u - t, str(i)), u
-    alike = window_correlation(forgets(drift.tau_s), start, stop)
+    alike = window_correlation(drift.correlation, start, stop)
     for k, name in enumerate(drift.names):
         rows = belief.select([f"{i}:{name}" for i in range(len(places))]).root
         np.testing.assert_allclose(alike[k], rows @ rows.T, atol=1e-10)

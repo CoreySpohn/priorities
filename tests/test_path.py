@@ -17,12 +17,14 @@ TICK = 2.0**-27
 
 
 @pytest.mark.medium(reason="compare separate and batched trees across mode counts")
-def test_insertion():
+@pytest.mark.parametrize("settle_s", (None, (0.3, 1e5, 2.0)))
+def test_insertion(settle_s):
     """Fails if a visit is keyed by order or the path rounds to whole seconds.
 
     Check additivity down to adjacent representable times at ten years.
     """
-    process = Process(("fast", "slow", "fixed"), [2.0, 1.0, 0.4], [1.0, yr2s, np.inf])
+    sigma, tau_s = [2.0, 1.0, 0.4], [1.0, yr2s, np.inf]
+    process = Process(("fast", "slow", "fixed"), sigma, tau_s, settle_s)
     key = jax.random.key(0)
     tick = np.spacing(LATE)
     spans = jnp.array(
@@ -45,7 +47,8 @@ def test_insertion():
     def many(p, key, edges):
         return jax.vmap(p.path(key).window)(*edges.T)
 
-    prefix = Process(process.names[:2], process.sigma[:2], process.tau_s[:2])
+    settle = None if settle_s is None else process.settle_s[:2]
+    prefix = Process(process.names[:2], process.sigma[:2], process.tau_s[:2], settle)
     for batch in (many, eqx.filter_jit(many)):
         values = batch(process, key, original)
         more = batch(process, key, inserted)
@@ -70,15 +73,17 @@ def test_insertion():
 
 
 @pytest.mark.medium(reason="sample covariance across short and long time scales")
-def test_path_law():
+@pytest.mark.parametrize("settle_s", (None, (0.03, 100.0)))
+def test_path_law(settle_s):
     """Fails if the bridge drops a correlation, including at the first split.
 
     Whiten by the joint step covariance so nearby windows test even a tiny
     increment. With 2000 draws, a diagonal error of 16 percent is five
     standard errors. Six standard errors give a family risk below 1e-5
-    (normal approximation for both starts). Include the final instant.
+    (normal approximation for both starts). Include the final instant. The known start
+    is for a mode that follows at once: a read gives no lead of a drive.
     """
-    process = Process(("fast", "slow"), [0.8, 2.0], [0.1, yr2s])
+    process = Process(("fast", "slow"), [0.8, 2.0], [0.1, yr2s], settle_s)
     windows = np.array(
         [
             [0.001, 0.011],
@@ -100,16 +105,21 @@ def test_path_law():
             return process.coast(displacement, b - a)[0]
 
         values = samples[1:]
+        if settle_s is not None:
+            return (values.ravel(),)
         return values.ravel(), (values + jax.vmap(shift)(*times[1:].T)).ravel()
 
     n = 2000
     keys = jax.random.split(jax.random.key(0), n)
     draws = eqx.filter_jit(jax.vmap(draw, (0, None)))(keys, jnp.asarray(times))
-    for state, samples in zip((process.stationary(), known), draws, strict=True):
+    starts = (process.stationary(), known)[: len(draws)]
+    for state, samples in zip(starts, draws, strict=True):
         previous = 0.0
         for i, (start, stop) in enumerate(windows):
             state = process.advance(state, start - previous, stop - start, str(i))
             previous = stop
+        means = [f"{i}:{name}" for i in range(len(windows)) for name in process.names]
+        state = state.select((*process.names, *means))
         # QR on the root avoids squaring the condition of the close pair.
         triangle = np.linalg.qr(np.asarray(state.root.T), mode="r").T
         white = np.linalg.solve(triangle, (samples - state.mean).T)
@@ -176,8 +186,12 @@ def test_window_edges():
 
 
 def test_window_bounds():
-    """Fails if times beyond the tree extrapolate its last cell."""
-    path = Process(("a",), [1.0], [1.0]).path(jax.random.key(0))
+    """Fails if times beyond the tree extrapolate its last cell, or the window over all
+    of it is not the mean of its halves."""
+    path = Process(("a",), [1.0], [1e9]).path(jax.random.key(0))
+    end = 2.0**32
+    halves = path.window(-end, 0.0) + path.window(0.0, end)
+    assert_allclose(path.window(-end, end), halves / 2, rtol=1e-12, atol=0)
     for start, stop in [(0.0, 2.0**33), (1.0, 0.0)]:
         with pytest.raises(eqx.EquinoxRuntimeError, match=r"grid|nonnegative"):
             path.window(start, stop)
