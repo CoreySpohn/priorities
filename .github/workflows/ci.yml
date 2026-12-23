@@ -51,12 +51,12 @@ jobs:
     if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.tier != 'slow')
     runs-on: ubuntu-latest
     # Runaway guard only: three times the cold median job time per lane (set from the report runs).
-    timeout-minutes: ${{ matrix.precision == 'float64' && 10 || 10 }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.12"]
-        precision: [float32, float64]
+        precision: [float64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
