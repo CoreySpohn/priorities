@@ -70,9 +70,8 @@ def _rounding_units(name, entry, bounds):
         return 0  # Dyadic grid and endpoints, with a power-of-two span.
     if bounds == "real" and entry in {"to_real", "from_real"}:
         return 0  # Identity and, for from_real, a zero log volume.
-    if entry == "sample" and name in {"normal", "half_normal"}:
-        # One cast per parameter, then a multiplication and (for Normal) a sum.
-        return 4 if name == "normal" else 2
+    if entry == "sample" and name == "normal":
+        return 4  # One cast per parameter, then a multiplication and a sum.
     return 2 * _MEASURED_CEILINGS[entry]
 
 

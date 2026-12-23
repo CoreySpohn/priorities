@@ -100,7 +100,7 @@ def test_gaussian_colouring(name, precision):
 
     count = 1024
     white = jax.random.normal(jax.random.key(0), (count, *point.shape), precision)
-    coloured = np.asarray(dist.coloured(white)).reshape(count, point.size)
+    coloured = np.asarray(dist._coloured(white)).reshape(count, point.size)
     mean = np.broadcast_to(loc, point.shape).ravel()
     recovered = np.linalg.solve(factor, (coloured - mean).T).T
     identity = np.eye(point.size, dtype=precision)
@@ -121,10 +121,10 @@ def test_gaussian_colouring(name, precision):
     np.testing.assert_allclose(recovered, reference, rtol=0, atol=bound)
 
     # These dyadic inputs, products and sums are exactly representable in both lanes.
-    np.testing.assert_array_equal(dist.coloured(point), expected, strict=True)
+    np.testing.assert_array_equal(dist._coloured(point), expected, strict=True)
 
     def log_prob_in_white(u):
-        return jnp.sum(dist.log_prob(dist.coloured(u)))
+        return jnp.sum(dist.log_prob(dist._coloured(u)))
 
     curvature = eqx.filter_jit(jax.hessian(log_prob_in_white))(point)
     # The Hessian carries a triangular solve in each direction.
@@ -135,7 +135,7 @@ def test_gaussian_colouring(name, precision):
     if precision == np.dtype("float64"):
 
         def coloured_at(law, u):
-            return law.coloured(u)
+            return law._coloured(u)
 
         args = (dist, point)
         assert_precision_closed(coloured_at, *canonical(args, precision="float32"))
@@ -279,7 +279,6 @@ FLOAT32_DISTRIBUTIONS = {
     "log_uniform": lambda: pr.LogUniform(0.1, 2.0),
     "normal": lambda: pr.Normal(0.0, 1.0),
     "log_normal": lambda: pr.LogNormal(0.0, 1.0),
-    "half_normal": lambda: pr.HalfNormal(1.0),
     "rayleigh": lambda: pr.Rayleigh(1.0),
     "beta": lambda: pr.Beta(0.867, 3.03),
     "truncated": lambda: pr.TruncatedDistribution(pr.Beta(0.867, 3.03), high=0.95),

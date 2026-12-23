@@ -5,6 +5,7 @@ from typing import ClassVar
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import optional
 from jax import Array
 from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import logsumexp, ndtr, ndtri
@@ -16,7 +17,6 @@ from priorities._distribution import (
     _mask_fill,
     _uniform,
     as_float,
-    debug_check,
     finish,
     is_valid,
     quantile,
@@ -34,10 +34,6 @@ _solve_lower = jnp.vectorize(
     lambda cholesky, rhs: solve_triangular(cholesky, rhs, lower=True),
     signature="(d,d),(d)->(d)",
 )
-
-
-def _optional(x):
-    return None if x is None else as_float(x)
 
 
 def _mixture_index(key, logits, shape):
@@ -82,8 +78,8 @@ class TruncatedDistribution(AbstractDistribution):
     """
 
     base_dist: AbstractDistribution
-    low: Array | None = eqx.field(default=None, converter=_optional)
-    high: Array | None = eqx.field(default=None, converter=_optional)
+    low: Array | None = eqx.field(default=None, converter=optional(as_float))
+    high: Array | None = eqx.field(default=None, converter=optional(as_float))
     event_dim: ClassVar[int] = 0
     has_icdf: ClassVar[bool] = True
 
@@ -216,7 +212,7 @@ class MultivariateNormal(AbstractDistribution):
         nan = jnp.isnan(arg).any(-1) | jnp.isnan(self.loc).any(-1)
         nan = nan | jnp.isnan(self.scale_tril).any((-2, -1))
         status = _mask_fill(is_valid(self), jnp.zeros_like(out, shape=()), -jnp.inf)
-        return _mask_fill(~nan, debug_check(self, status), jnp.nan)
+        return _mask_fill(~nan, status, jnp.nan)
 
     def _mask(self, out, arg):
         return _mask_fill(self._status(out, arg)[..., None] == 0, out, jnp.nan)
@@ -224,15 +220,7 @@ class MultivariateNormal(AbstractDistribution):
     def _whiten(self, value):
         return _solve_lower(self.scale_tril, value - self.loc)
 
-    def coloured(self, u: Array) -> Array:
-        """Return ``loc + scale_tril @ u`` over the trailing event axis.
-
-        Args:
-            u: Standard-normal draws with one coordinate per event dimension.
-
-        Returns:
-            The draws mapped onto this distribution.
-        """
+    def _coloured(self, u: Array) -> Array:
         return self.loc + jnp.einsum("...ij,...j->...i", self.scale_tril, u)
 
     def log_prob(self, value):
@@ -253,7 +241,7 @@ class MultivariateNormal(AbstractDistribution):
     def sample(self, key, sample_shape=()):
         low, _ = self.support()
         noise = jax.random.normal(key, (*sample_shape, *low.shape), low.dtype)
-        return self._mask(self.coloured(noise), noise)
+        return self._mask(self._coloured(noise), noise)
 
     def cdf(self, value):
         return self._mask(ndtr(self._whiten(value)), value)
@@ -269,7 +257,7 @@ class MultivariateNormal(AbstractDistribution):
         """
         q = _inexact_arg(q, self.loc, self.scale_tril)
         inside = _mask_fill((q >= 0) & (q <= 1), q, jnp.nan)
-        return self._mask(self.coloured(ndtri(inside)), q)
+        return self._mask(self._coloured(ndtri(inside)), q)
 
 
 class Mixture(AbstractDistribution):
@@ -338,7 +326,7 @@ class Mixture(AbstractDistribution):
         terms = self._log_mix() + parts
         some = jnp.any(terms > -jnp.inf, -1) & is_valid(self)
         out = logsumexp(_mask_fill(some[..., None], terms, 0.0), -1)
-        out = _mask_fill(some, debug_check(self, out), -jnp.inf)
+        out = _mask_fill(some, out, -jnp.inf)
         nan = jnp.isnan(parts).any(-1) | jnp.isnan(self.mixing_logits).any(-1)
         return _mask_fill(~nan, out, jnp.nan)
 
@@ -377,7 +365,7 @@ class Mixture(AbstractDistribution):
             raise NotImplementedError("a Mixture over an event axis has no cdf")
         parts = self.component_distribution.cdf(self._per_component(value))
         out = jnp.sum(jnp.exp(self._log_mix()) * parts, -1)
-        return _mask_fill(is_valid(self), debug_check(self, out), jnp.nan)
+        return _mask_fill(is_valid(self), out, jnp.nan)
 
     def icdf(self, q):
         raise NotImplementedError("Mixture has no quantile; has_icdf is False")

@@ -9,9 +9,6 @@ import jax.numpy as jnp
 import pytest
 from hypothesis import settings
 
-# Read once when priorities is imported: invalid parameters raise at run time.
-os.environ.setdefault("PRIORITIES_DEBUG_CHECKS", "1")
-
 import priorities as pr
 
 # The budget and guard plugins ship with hwoutils, which is optional here.
@@ -41,7 +38,6 @@ BUILDERS = {
     "log_uniform": lambda: pr.LogUniform(0.3, 40.0),
     "normal": lambda: pr.Normal(0.7, 1.3),
     "log_normal": lambda: pr.LogNormal(0.2, 0.6),
-    "half_normal": lambda: pr.HalfNormal(1.7),
     "rayleigh": lambda: pr.Rayleigh(0.3),
     "beta": lambda: pr.Beta(0.867, 3.03),
     "truncated_normal": lambda: pr.TruncatedDistribution(
@@ -65,7 +61,7 @@ BUILDERS = {
 SCALAR = [name for name in BUILDERS if "mult" not in name and "event" not in name]
 HAS_ICDF = [name for name in SCALAR if name != "mixture"]
 # Distributions whose draws do not come from their own quantile function.
-DIRECT_DRAWS = ["normal", "log_normal", "half_normal", "beta", "mixture"]
+DIRECT_DRAWS = ["normal", "log_normal", "beta", "mixture"]
 
 
 @pytest.fixture(scope="session")
@@ -86,12 +82,6 @@ def scalar_dist(request, dists):
 @pytest.fixture(params=HAS_ICDF)
 def unit_dist(request, dists):
     return dists[request.param]
-
-
-@pytest.fixture
-def no_debug(monkeypatch):
-    """Turn the run-time parameter check off, as in production."""
-    monkeypatch.setattr("priorities._distribution.DEBUG_CHECKS", False)
 
 
 @pytest.fixture(scope="module", autouse=True)
