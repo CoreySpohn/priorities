@@ -20,13 +20,20 @@ from operator import add, index
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from hwoutils.leaves import is_concrete
-from hwoutils.status import NONFINITE, is_unknown
+from hwoutils.leaves import optional
+from hwoutils.status import (
+    INACCURATE,
+    INVALID_VARIANCE,
+    NONFINITE,
+    as_status,
+    is_unknown,
+)
 from jax import Array
 
 from priorities._distribution import as_float
 from priorities._gaussian import Factor, Gaussian
 from priorities._law import AbstractLaw
+from priorities._process import _root
 from priorities._roots import (
     couple,
     couple_transposed,
@@ -35,27 +42,7 @@ from priorities._roots import (
     volume_error,
 )
 
-INVALID_VARIANCE = 1 << 10
-"""The noise of a pixel has a negative variance, or none at all. A kind of unknown."""
-INACCURATE = 1 << 11
-"""A log density may be off by more than 0.01. A kind of unknown."""
 _MAX_ERROR = 0.01  # tol: statistical, units of log density
-
-
-def _as_words(status):
-    """Store status words, and refuse a mask, which does not say what is good."""
-    words = jnp.asarray(status)
-    if not jnp.issubdtype(words.dtype, jnp.integer):
-        raise TypeError("status must hold integer words, with 0 for known")
-    if is_concrete(words) and words.dtype.itemsize > 4:
-        with jax.ensure_compile_time_eval():
-            if jnp.any((words < -(1 << 31)) | (words >= 1 << 32)):
-                raise ValueError("a status word must fit in 32 bits")
-    return words.astype(jnp.int32)
-
-
-def _optional(array):
-    return None if array is None else as_float(array)
 
 
 class ReadOffsets(eqx.Module):
@@ -88,7 +75,7 @@ class ReadOffsets(eqx.Module):
     row: Array = eqx.field(converter=as_float)
     column: Array = eqx.field(converter=as_float)
     alternating: Array = eqx.field(converter=as_float)
-    weights: Array | None = eqx.field(default=None, converter=_optional)
+    weights: Array | None = eqx.field(default=None, converter=optional(as_float))
 
     @property
     def integrations(self) -> int:
@@ -189,7 +176,7 @@ class GridNoise(eqx.Module):
 
     before: Array = eqx.field(converter=as_float)
     after: Array = eqx.field(converter=as_float)
-    kernel: Array | None = eqx.field(default=None, converter=_optional)
+    kernel: Array | None = eqx.field(default=None, converter=optional(as_float))
     offsets: ReadOffsets | None = None
 
     def __check_init__(self):
@@ -292,9 +279,9 @@ class SetLaw(AbstractLaw):
     """
 
     mean: Array = eqx.field(converter=as_float)
-    status: Array = eqx.field(converter=_as_words)
+    status: Array = eqx.field(converter=as_status)
     noise: GridNoise
-    image: Array | None = eqx.field(converter=_optional)
+    image: Array | None = eqx.field(converter=optional(as_float))
     response: Array = eqx.field(converter=as_float)
     belief: Gaussian
     reads: tuple[tuple[int, ...], ...] = eqx.field(
@@ -407,10 +394,7 @@ class SetLaw(AbstractLaw):
             return jax.random.normal(key, shape, data.dtype)
 
         def draw(key, variance):
-            # A width of zero has no derivative, and noise without variance none either.
-            some = variance != 0
-            width = jnp.sqrt(jnp.where(some, variance, 1.0))
-            return jnp.where(some, width * normal(key, variance.shape), 0.0)
+            return _root(variance) * normal(key, variance.shape)
 
         if law.offsets is not None:
             noise, lines = jax.random.split(noise)
@@ -468,7 +452,7 @@ class SetLaw(AbstractLaw):
         shape = self.mean.shape
         if jnp.shape(data) != shape:
             raise ValueError(f"data have shape {jnp.shape(data)}, and the law {shape}")
-        words = jnp.broadcast_to(_as_words(status), shape)
+        words = jnp.broadcast_to(as_status(status), shape)
         return _score((self,), (data,), (words,))
 
     def _whiten(self, data, words, read):
@@ -788,7 +772,7 @@ class GroupedLaw(AbstractLaw):
         if not isinstance(status, tuple | list):
             status = (status,) * len(data)
         words = [
-            jnp.broadcast_to(_as_words(each), shape)
+            jnp.broadcast_to(as_status(each), shape)
             for each, shape in zip(status, shapes, strict=True)
         ]
         return _score(self._laws(), data, words)
