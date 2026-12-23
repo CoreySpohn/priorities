@@ -41,11 +41,11 @@ LAWS = {"AbstractLaw", "AbstractDistribution", "Gaussian", "GroupedLaw", "SetLaw
 PARTS = {"Factor", "GridNoise", "Path", "Process", "ReadOffsets", "Scored"}
 STATUS = {"INACCURATE", "INVALID_VARIANCE"}
 FUNCTIONS = {
+    "pixel_root",
     "to_real",
     "from_real",
     "real_log_prob",
     "correlation",
-    "pixel_root",
     "window_correlation",
 }
 
