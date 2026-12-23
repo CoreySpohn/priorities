@@ -19,7 +19,6 @@ DENSITIES = {
     "log_uniform": (lambda p: pr.LogUniform(*p), (0.3, 4.0), 1.1),
     "normal": (lambda p: pr.Normal(*p), (0.7, 1.3), 0.2),
     "log_normal": (lambda p: pr.LogNormal(*p), (0.2, 0.6), 1.4),
-    "half_normal": (lambda p: pr.HalfNormal(*p), (1.7,), 0.9),
     "rayleigh": (lambda p: pr.Rayleigh(*p), (0.8,), 0.6),
     "beta": (lambda p: pr.Beta(*p), (0.867, 3.03), 0.3),
     "truncated_normal": (
@@ -160,11 +159,7 @@ def test_from_real_lands_in_the_support(name, dists, precision, x):
     """Any real coordinate maps into the support and back to itself.
 
     Fails if a transform leaves the support or the pair is not an inverse.
-    Preserve the float64 relative tolerance of 1e-12. In float32, the
-    Rayleigh log/exp round trip has relative error proportional to the
-    rounding in log(value), plus the rounding of exp. For the other
-    transforms, allow eight rounding units at one or the value scale
-    for the logarithms, sigmoid, and the arithmetic at the cuts.
+    Tolerance: 1e-12 relative.
 
     Args:
         name: Distribution fixture name.
@@ -177,11 +172,4 @@ def test_from_real_lands_in_the_support(name, dists, precision, x):
     value, log_volume = pr.from_real(dist, jnp.asarray(x))
     assert bool((value >= low) & (value <= high)) and bool(jnp.isfinite(log_volume))
     again, _ = pr.from_real(dist, pr.to_real(dist, value))
-    if precision == np.dtype("float64"):
-        np.testing.assert_allclose(again, value, rtol=1e-12, atol=0)
-    elif name == "rayleigh":
-        relative = float(ulps(2, 1 + jnp.abs(jnp.log(value))))
-        np.testing.assert_allclose(again, value, rtol=relative, atol=0)
-    else:
-        bound = float(ulps(8, jnp.maximum(1.0, jnp.abs(value))))
-        np.testing.assert_allclose(again, value, rtol=0, atol=bound)
+    np.testing.assert_allclose(again, value, rtol=1e-12, atol=0)

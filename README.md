@@ -57,7 +57,6 @@ assert jnp.isfinite(score.concentration1)
 | `LogUniform(low, high)` | `[low, high]`, `low > 0` | yes |
 | `Normal(loc, scale)` | the real line | yes |
 | `LogNormal(loc, scale)` | `(0, inf)` | yes |
-| `HalfNormal(scale)` | `[0, inf)` | yes |
 | `Rayleigh(scale)` | `(0, inf)` | yes |
 | `Beta(concentration1, concentration0)` | `(0, 1)` | yes |
 | `TruncatedDistribution(base_dist, low, high)` | the cut of a scalar distribution | yes |
@@ -224,8 +223,8 @@ The docstring of `check_scores` says what the test cannot see.
   event axis. The components of a `Mixture` are one distribution whose batch has a
   last axis of length `K`.
 - **Precision.** The output dtype is the promotion of the argument and the
-  parameters. A distribution built from Python numbers follows its argument, so it
-  serves float32 and float64 pipelines alike. Nothing is built at import:
+  parameters. A distribution built from Python numbers follows its argument.
+  Nothing is built at import:
   enable x64 before constructing a distribution, not before importing the package.
 - **Off the support.** `log_prob` is exactly `-inf` outside the support,
   with a zero gradient, and NaN for a NaN value.
@@ -233,8 +232,7 @@ The docstring of `check_scores` says what the test cannot see.
   domain raises `ValueError`. Under a transformation the parameters are
   traced and cannot be inspected, so `log_prob` returns `-inf` and the other
   methods return NaN: a sampler that proposes an invalid parameter rejects
-  it. Set `PRIORITIES_DEBUG_CHECKS=1` before import to raise at run time
-  instead.
+  it.
 - **Truncation.** Which sides are cut is static: `None` leaves a side open.
   The mass of the cut is computed from the base distribution's `cdf`, so a cut
   far in a tail loses relative precision.

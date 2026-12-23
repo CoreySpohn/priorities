@@ -7,12 +7,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.leaves import canonical
 from hwoutils.numerics import eps
-from hwoutils.testing import assert_precision_closed, precision_pair
 
 import priorities as pr
-from priorities.testing import icdf_round_trip
 
 
 def test_same_key_gives_the_same_draws(dist):
@@ -100,7 +97,7 @@ def test_gaussian_colouring(name, precision):
 
     count = 1024
     white = jax.random.normal(jax.random.key(0), (count, *point.shape), precision)
-    coloured = np.asarray(dist.coloured(white)).reshape(count, point.size)
+    coloured = np.asarray(dist._coloured(white)).reshape(count, point.size)
     mean = np.broadcast_to(loc, point.shape).ravel()
     recovered = np.linalg.solve(factor, (coloured - mean).T).T
     identity = np.eye(point.size, dtype=precision)
@@ -120,11 +117,11 @@ def test_gaussian_colouring(name, precision):
     bound = 8 * eps(precision) * max(1, np.abs(reference).max()) * cond
     np.testing.assert_allclose(recovered, reference, rtol=0, atol=bound)
 
-    # These dyadic inputs, products and sums are exactly representable in both lanes.
-    np.testing.assert_array_equal(dist.coloured(point), expected, strict=True)
+    # These dyadic inputs, products and sums are exactly representable.
+    np.testing.assert_array_equal(dist._coloured(point), expected, strict=True)
 
     def log_prob_in_white(u):
-        return jnp.sum(dist.log_prob(dist.coloured(u)))
+        return jnp.sum(dist.log_prob(dist._coloured(u)))
 
     curvature = eqx.filter_jit(jax.hessian(log_prob_in_white))(point)
     # The Hessian carries a triangular solve in each direction.
@@ -132,14 +129,6 @@ def test_gaussian_colouring(name, precision):
     np.testing.assert_allclose(
         np.asarray(curvature).reshape(identity.shape), -identity, rtol=0, atol=bound
     )
-    if precision == np.dtype("float64"):
-
-        def coloured_at(law, u):
-            return law.coloured(u)
-
-        args = (dist, point)
-        assert_precision_closed(coloured_at, *canonical(args, precision="float32"))
-        precision_pair(coloured_at, args, bound=0)
 
 
 @pytest.mark.parametrize("compiled", [False, True])
@@ -233,9 +222,6 @@ def test_mixture_preserves_jax_categorical_draws(name, high, dists, precision):
     previous = jax.config.jax_high_dynamic_range_gumbel
     jax.config.update(option, high)
     try:
-        if precision == np.dtype("float64"):
-            narrow = canonical(dist, precision="float32")
-            assert_precision_closed(lambda model, k: model.sample(k, (2,)), narrow, key)
         np.testing.assert_array_equal(dist.sample(key, (count,)), reference(key))
         np.testing.assert_array_equal(
             jax.jit(lambda draw_key: dist.sample(draw_key, (count,)))(key),
@@ -274,81 +260,20 @@ def test_parameters_are_array_leaves_and_do_not_retrace():
     )
 
 
-FLOAT32_DISTRIBUTIONS = {
-    "uniform": lambda: pr.Uniform(0.0, 1.0),
-    "log_uniform": lambda: pr.LogUniform(0.1, 2.0),
-    "normal": lambda: pr.Normal(0.0, 1.0),
-    "log_normal": lambda: pr.LogNormal(0.0, 1.0),
-    "half_normal": lambda: pr.HalfNormal(1.0),
-    "rayleigh": lambda: pr.Rayleigh(1.0),
-    "beta": lambda: pr.Beta(0.867, 3.03),
-    "truncated": lambda: pr.TruncatedDistribution(pr.Beta(0.867, 3.03), high=0.95),
-}
+def test_integer_parameters_draw_floating_values():
+    """A record built from integers draws floating values.
 
-
-@pytest.mark.parametrize("name", list(FLOAT32_DISTRIBUTIONS))
-@pytest.mark.float64_only(reason="compares weak float64 parameters with float32 inputs")
-def test_float32_in_gives_float32_out(name):
-    """With x64 on, a record built from Python numbers returns its argument's dtype.
-
-    Fails if a record forces float64 (a constant typed as an array, or a
-    support bound that loses its weak type), which would silently double the
-    precision and the cost of a float32 pipeline.
+    Fails if a draw takes the integer dtype of the parameters.
     """
-    dist = FLOAT32_DISTRIBUTIONS[name]()
-    value = jnp.asarray(0.3, jnp.float32)
-    outputs = [dist.log_prob(value), dist.cdf(value), pr.to_real(dist, value)]
-    outputs += [*pr.from_real(dist, value), pr.real_log_prob(dist, value)]
-    if dist.has_icdf:
-        outputs.append(dist.icdf(value))
-    assert {out.dtype for out in outputs} == {jnp.dtype(jnp.float32)}
-    assert dist.sample(jax.random.key(0)).dtype == jnp.float64
-
-
-def test_strongly_typed_parameters_set_the_dtype(precision):
-    """The output dtype is the promotion of the argument and the parameters.
-
-    Fails if float32 parameters are promoted by a draw, or float64 parameters
-    are truncated to a float32 argument.
-    """
-    key = jax.random.key(0)
-    single = pr.Normal(jnp.float32(0.0), jnp.float32(1.0))
-    assert single.sample(key).dtype == jnp.float32
-    assert single.log_prob(jnp.asarray(0.3, precision)).dtype == precision
-    native = pr.Normal(jnp.asarray(0.0, precision), jnp.asarray(1.0, precision))
-    assert native.log_prob(jnp.float32(0.3)).dtype == precision
-    # A list parameter is a strongly typed array, so a float32 mixture is
-    # built from float32 arrays.
-    weights, locs = jnp.zeros(2, jnp.float32), jnp.array([0.0, 1.0], jnp.float32)
-    mixture = pr.Mixture(weights, pr.Normal(locs, 1.0))
-    value = jnp.float32(0.3)
-    for out in (mixture.log_prob(value), mixture.cdf(value), mixture.sample(key)):
-        assert out.dtype == jnp.float32
     whole = pr.Uniform(0, 1)
-    assert jnp.issubdtype(whole.sample(key).dtype, jnp.floating)
-
-
-def test_float32_beta_quantile_floor():
-    """The float32 Beta quantile round trip stays at its measured floor.
-
-    Fails if the float32 path loses more than rounding of the inputs
-    explains. Tolerance: 5e-5 relative to min(u, 1 - u) after the 4-ulp input
-    allowance, spike (measured 6.5e-6 for both distributions).
-    """
-    shapes = jnp.float32(0.867), jnp.float32(3.03)
-    beta = pr.Beta(*shapes)
-    error = icdf_round_trip(beta, jnp.float32)
-    assert error.dtype == jnp.float32
-    assert float(jnp.max(error)) < 5e-5
-    cut = pr.TruncatedDistribution(beta, high=jnp.float32(0.95))
-    assert float(jnp.max(icdf_round_trip(cut, jnp.float32))) < 5e-5
+    assert whole.sample(jax.random.key(0)).dtype == jnp.float64
 
 
 def test_no_dist_or_array_exists_at_import():
     """Importing the package builds no distribution and no array.
 
     Fails if a module-level default is converted before the caller enables
-    x64, which would freeze it at float32 (0.867 would be off by 1.6e-8).
+    x64, which would freeze it narrow (0.867 would be off by 1.6e-8).
     """
     modules = [m for name, m in sys.modules.items() if name.startswith("priorities")]
     assert len(modules) >= 5

@@ -30,7 +30,6 @@ REFERENCES = {
         st.lognorm(0.6, scale=np.exp(0.2)).ppf,
         st.lognorm(0.6, scale=np.exp(0.2)),
     ),
-    "half_normal": (st.halfnorm(scale=1.7).ppf, st.halfnorm(scale=1.7)),
     "rayleigh": (st.rayleigh(scale=0.3).ppf, st.rayleigh(scale=0.3)),
     "beta": (BETA.ppf, BETA),
     "truncated_normal": (

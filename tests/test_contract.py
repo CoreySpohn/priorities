@@ -65,7 +65,6 @@ def test_beta_draws_follow_the_configured_shapes(dists, precision):
 MUTANTS = {
     "normal": lambda: pr.Normal(0.7, 1.3 * 1.05),
     "log_normal": lambda: pr.LogNormal(0.2, 0.6 * 1.05),
-    "half_normal": lambda: pr.HalfNormal(1.7 * 1.05),
     "beta": lambda: pr.Beta(0.867 * 1.05, 3.03),
     "multivariate_normal": lambda: pr.MultivariateNormal(
         MEAN, jnp.array(CHOLESKY) * 1.05
@@ -187,7 +186,6 @@ ENDPOINTS = [
     ("uniform", -1.5, -math.log(4.0)),
     ("uniform", 2.5, -math.log(4.0)),
     ("log_uniform", 0.3, -math.log(0.3 * math.log(40.0 / 0.3))),
-    ("half_normal", 0.0, 0.5 * math.log(2 / math.pi) - math.log(1.7)),
     ("rayleigh", 0.0, -math.inf),
     ("log_normal", 0.0, -math.inf),
     ("beta", 0.0, -math.inf),
@@ -263,7 +261,6 @@ INVALID = {
     "log_uniform": (lambda m: m.low, -0.3),
     "normal": (lambda m: m.scale, -1.3),
     "log_normal": (lambda m: m.scale, -0.6),
-    "half_normal": (lambda m: m.scale, -1.7),
     "rayleigh": (lambda m: m.scale, 0.0),
     "beta": (lambda m: m.concentration1, -0.867),
     "truncated_normal": (lambda m: m.low, 3.0),
@@ -285,7 +282,7 @@ def _interior(dist):
 
 
 @pytest.mark.parametrize("name", list(INVALID))
-def test_invalid_parameters_give_zero_mass(name, dists, no_debug):
+def test_invalid_parameters_give_zero_mass(name, dists):
     """Parameters outside their domain give -inf from log_prob and NaN elsewhere.
 
     Fails if an invalid parameter gives a finite density (a sampler would
@@ -315,17 +312,6 @@ def test_invalid_parameters_give_zero_mass(name, dists, no_debug):
         type(bad)(*(getattr(bad, field.name) for field in dataclasses.fields(bad)))
 
 
-def test_debug_flag_raises_for_invalid_parameters(dists):
-    """With the debug flag on, invalid traced parameters raise at run time.
-
-    Fails if the flag is ignored, which would let a masked parameter bug
-    through the test suite unseen.
-    """
-    bad = _invalid("normal", dists["normal"])
-    with pytest.raises(eqx.EquinoxRuntimeError, match="outside their domain"):
-        eqx.filter_jit(lambda record: record.log_prob(0.3))(bad)
-
-
 def test_truncated_refuses_a_base_without_a_scalar_icdf(dists):
     """TruncatedDistribution refuses an event distribution or a mixture at construction.
 
@@ -336,16 +322,14 @@ def test_truncated_refuses_a_base_without_a_scalar_icdf(dists):
             pr.TruncatedDistribution(dists[name], high=1.0)
 
 
-def test_mixture_refuses_optional_maps(dists):
-    """A mixture declares no inverse CDF and refuses Gaussian colouring.
+def test_mixture_refuses_the_maps_it_lacks(dists):
+    """A mixture declares no inverse CDF, and one over an event axis has no CDF.
 
     Fails if a consumer could build a unit-cube sampler on a distribution without a
-    quantile or treat the mixture as an affine map of a standard normal.
+    quantile.
     """
     assert not dists["mixture"].has_icdf
     with pytest.raises(NotImplementedError, match="has_icdf"):
         dists["mixture"].icdf(0.5)
     with pytest.raises(NotImplementedError, match="event axis"):
         dists["event_mixture"].cdf(jnp.zeros(3))
-    with pytest.raises(NotImplementedError, match="Mixture has no colouring"):
-        dists["mixture"].coloured(jnp.zeros(()))
