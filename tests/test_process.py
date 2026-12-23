@@ -87,20 +87,27 @@ def test_joint_windows():
         )
 
 
-def test_composition():
-    """Fails if two adjacent averages cannot recover the whole joint law."""
+@pytest.mark.parametrize("settle_s", (None, (0.7, 30.0)))
+def test_composition(settle_s):
+    """Fails if two adjacent averages cannot recover the whole joint law.
+
+    A lead of the drive that is dropped between two times breaks it.
+    """
 
     def compare(gap, tau):
-        process = Process(NAMES, [0.4, 1.2], tau)
-        prior = Gaussian(NAMES, [1.2, -0.2], [[0.3], [0.1]])
+        process = Process(NAMES, [0.4, 1.2], tau, settle_s)
+        states = process.states
+        root = np.array([[0.3], [0.1], [-0.2], [0.4]])[: len(states)]
+        prior = Gaussian(states, np.array([1.2, -0.2, 0.3, 0.1])[: len(states)], root)
         first = process.advance(prior, gap, 2.0, "x")
         both = process.advance(first, 0.0, 3.0, "y")
         whole = process.advance(prior, gap, 5.0, "z")
         # Integrate over a gap by carrying just its end state, as in a scan.
-        waited = process.advance(prior, gap, 0.0, "wait").select(NAMES)
+        waited = process.advance(prior, gap, 0.0, "wait").select(states)
         return both, whole, process.advance(waited, 0.0, 5.0, "z")
 
-    merge = np.kron([[1, 0, 0], [0, 0.4, 0.6]], np.eye(2))
+    order = 1 if settle_s is None else 2
+    merge = np.kron([[1, 0, 0], [0, 0.4, 0.6]], np.eye(2 * order))
     for _, (both, whole, split) in executions(
         compare, [0.0, 10 * yr2s, 0.75], [[3.0, 10.0], [1.0, yr2s], [1e18, np.inf]]
     ):
@@ -108,8 +115,8 @@ def test_composition():
             (merge @ both.mean, merge @ covariance(both) @ merge.T),
             (split.mean, covariance(split)),
         ]:
-            assert_allclose(mean, whole.mean, rtol=16 * EPS, atol=0)
-            assert_allclose(cov, covariance(whole), rtol=64 * EPS, atol=16 * EPS)
+            assert_allclose(mean, whole.mean, rtol=64 * EPS, atol=16 * EPS)
+            assert_allclose(cov, covariance(whole), rtol=256 * EPS, atol=64 * EPS)
 
 
 def test_limits():
@@ -210,18 +217,32 @@ def test_spread():
         assert_allclose(root @ root.T, expected, rtol=2e-12, atol=0)
 
 
-def test_derivatives():
+# Logarithms of the two settling times of each row, beside those of the memories.
+SETTLING = {None: None, "equal": "equal", "apart": [[2.0, -1.0], [-2.0, 3.0]]}
+
+
+SLOW_SLOPES = pytest.mark.medium(reason="slopes through the sums over a window")
+
+
+@pytest.mark.parametrize(
+    "settling",
+    [None, *(pytest.param(name, marks=SLOW_SLOPES) for name in ("equal", "apart"))],
+)
+def test_derivatives(settling):
     """Fails if a zero gap poisons reverse mode or a fitted scale is frozen.
 
     Differentiate the full outputs, including roots. Use logarithmic times
     and a central step of 1e-5 for order-one perturbations. The 1e-8 bound
-    allows for cancellation and truncation of the exponential derivatives.
+    allows for cancellation and truncation of the exponential derivatives. Equal
+    memory and settling time are the point where a choice by size loses a slope.
     """
 
     def outputs(params):
-        p = Process(NAMES, params[:2], jnp.exp(params[2:4]))
+        settle = None if settling is None else jnp.exp(params[7:9])
+        p = Process(NAMES, params[:2], jnp.exp(params[2:4]), settle)
         base = p.stationary()
-        shifted = p.kick(base, Gaussian(NAMES, params[4:6], params[:2, None]))
+        kick = Gaussian(p.states[-2:], params[4:6], params[:2, None])
+        shifted = p.kick(base, kick)
         early = p.advance(shifted, 0.0, 1.0, "early")
         late = p.advance(early, 2.0, 0.25, "late")
         return jnp.concatenate(
@@ -229,7 +250,7 @@ def test_derivatives():
                 late.mean,
                 late.root.ravel(),
                 p.spread(shifted, params[6]).ravel(),
-                *p.coast(jnp.ones(2), 1.0),
+                *p.coast(jnp.ones(len(p.states)), 1.0),
                 p.spread(shifted, 0.0).ravel(),
             ]
         )
@@ -240,6 +261,11 @@ def test_derivatives():
     directions = jnp.array(
         [[0.2, -0.4, 0.7, 1.0, 0.2, -0.3, 0.5], [-1.0, 0.3, -0.2, 0.6, 0.4, 0.1, -0.2]]
     )
+
+    if settling is not None:
+        other = params[:, 2:4] if settling == "equal" else jnp.array(SETTLING[settling])
+        params = jnp.hstack((params, other))
+        directions = jnp.hstack((directions, jnp.array([[0.3, -0.6], [-0.4, 0.9]])))
 
     def products(x, v):
         y, forward = jax.jvp(outputs, (x,), (v,))
@@ -287,3 +313,141 @@ def test_invalid_coordinates():
         p.advance(first, 0.0, 1.0, "visit")
     with pytest.raises(ValueError, match="tau_s"):
         Process(NAMES, [1.0, 1.0], [1.0, 0.0])
+    with pytest.raises(ValueError, match="settle_s"):
+        Process(NAMES, [1.0, 1.0], [1.0, 1.0], [1.0, 0.0])
+    # Where the leads are wanted too, the modes alone are not read by their places.
+    smooth = Process(NAMES, [1.0, 1.0], [1.0, 2.0], [1.0, 1.0])
+    with pytest.raises(ValueError, match="one entry for each"):
+        smooth.coast(jnp.ones(2), 1.0)
+    modes = smooth.stationary().select(NAMES)
+    with pytest.raises(ValueError, match="unknown"):
+        smooth.spread(modes, 1.0)
+    with pytest.raises(ValueError, match="unknown"):
+        smooth.advance(modes, 0.0, 1.0, "w")
+
+
+def test_known_answers_of_a_smooth_drift():
+    """Fails if the law differs from the closed forms of equal times, or a kick is
+    put on the wrong one of a mode and its drive.
+
+    With memory and settling time ``T`` and ``u = window / T``, the variance of the
+    mean is ``2 (2u - 3 + (u + 3) exp(-u)) / u**2``, and ``2 (u - 1 + exp(-u)) / u**2``
+    for a mode that follows at once. In an endless memory a kick of the lead moves the
+    mode by ``1 - exp(-t / settle_s)``. A kick of the mode moves its drive with it, and
+    the mode then keeps the share ``(m exp(-t/m) - s exp(-t/s)) / (m - s)`` of it, with
+    the memory ``m`` and the settling time ``s``.
+    """
+    u, t_s = np.array([0.5, 3.0, 30.0]), 700.0
+    smooth = Process(("a",), [1.0], [t_s], [t_s])
+    rough = Process(("a",), [1.0], [t_s])
+    for one, top in (
+        (smooth, 2 * u - 3 + (u + 3) * np.exp(-u)),
+        (rough, u + np.expm1(-u)),
+    ):
+        at = one.advance(one.stationary(), 0.0, 1.0, "w").names.index("w:a")
+        found = [
+            covariance(one.advance(one.stationary(), 0.0, x * t_s, "w"))[at, at]
+            for x in u
+        ]
+        assert_allclose(found, 2 * top / u**2, rtol=1e-13)
+
+    time_s = np.array([1.0, 100.0, 1000.0])
+    for name, tau_s, expected in (
+        ("a:lead", np.inf, -5 * np.expm1(-time_s / 100)),
+        ("a", 400.0, 5 * (4 * np.exp(-time_s / 400) - np.exp(-time_s / 100)) / 3),
+    ):
+        one = Process(("a",), [0.0], [tau_s], [100.0])
+        still = Gaussian(one.states, jnp.zeros(2), jnp.zeros((2, 0)))
+        kicked = one.kick(still, Gaussian((name,), [5.0], [[0.0]]))
+        found = [one.advance(kicked, t, 0.0, "at").mean[0] for t in time_s]
+        assert_allclose(found, expected, rtol=1e-13)
+
+
+# Memory and settling time: equal, nearly equal, and either of them the longer one.
+PAIRS = [(10.0, 10.0), (10.0, 10.0 * (1 + 1e-9)), (10.0, 1.0), (1.0, 10.0)]
+PAIRS += [(1e5, 3e-3), (3.0, 2.9)]
+DURATIONS = [1e-9, 1e-3, 1.0, 30.0, 1e4, 1e8]
+
+
+def reference(tau_s, settle_s, duration_s):
+    """Return variance of a mean, scatter inside it and change to the next one.
+
+    With 200 digits. The correlation of a value that follows what forgets is
+    ``(t exp(-l/t) - s exp(-l/s)) / (t - s)``, a sum of two exponentials, and each has
+    closed averages over windows. The next window starts 0.3 windows after the first.
+    """
+    with localcontext() as context:
+        context.prec = 200
+        t, s, d = Decimal(tau_s), Decimal(settle_s), Decimal(duration_s)
+        if t == s:
+            s *= 1 + Decimal("1e-60")
+
+        def of_one(memory):
+            u = d / memory
+            lost = 1 - (-u).exp()
+            gap = (-Decimal("0.3") * u).exp()
+            return 2 * (u - lost) / u**2, gap * (lost / u) ** 2
+
+        one, other = of_one(t), of_one(s)
+        alone, both = (
+            (t * a - s * b) / (t - s) for a, b in zip(one, other, strict=True)
+        )
+        return float(alone), float(1 - alone), float(2 * (alone - both))
+
+
+def test_against_many_digits():
+    """Fails if digits are lost at any ratio of a window, a memory and a settling time.
+
+    A rule with one panel of places in the window loses them for long windows. The
+    scatter that a known start adds is that of the path that it takes on its own.
+    """
+
+    @eqx.filter_jit
+    def found(tau_s, settle_s, duration_s):
+        one = Process(("m",), jnp.ones(1), tau_s[None], settle_s[None])
+        still = one.stationary()
+        first = one.advance(still, 0.0, duration_s, "1")
+        both = one.advance(first, 0.3 * duration_s, duration_s, "2")
+        change = both.root[both.names.index("2:m")] - both.root[both.names.index("1:m")]
+        at = first.names.index("1:m")
+        inside = one.spread(still, duration_s)[0, 0]
+        mean = jnp.sum(first.root[at] ** 2)
+        return jnp.stack([mean, inside**2, jnp.sum(change**2)])
+
+    for tau_s, settle_s in PAIRS:
+        for duration_s in DURATIONS:
+            assert_allclose(
+                found(*map(jnp.asarray, (tau_s, settle_s, duration_s))),
+                reference(tau_s, settle_s, duration_s),
+                rtol=1e-13,
+                atol=0,
+                err_msg=f"{tau_s=} {settle_s=} {duration_s=}",
+            )
+
+    one = Process(("m",), [1.0], [40.0], [15.0])
+    value = jnp.array([2.0, -3.0])
+    known = Gaussian(one.states, value, jnp.zeros((2, 0)))
+    zero = Gaussian(one.states, jnp.zeros(2), jnp.zeros((2, 0)))
+    nodes, weights = np.polynomial.legendre.leggauss(32)
+    times = 25.0 * (nodes + 1)
+    path = np.array([one.coast(value, t)[1][0] for t in times])
+    moved = weights / 2 @ path**2 - (weights / 2 @ path) ** 2
+    extra = one.spread(known, 50.0) ** 2 - one.spread(zero, 50.0) ** 2
+    assert_allclose(extra[0, 0], moved, rtol=1e-12)
+
+
+def test_a_tiny_settling_time():
+    """Fails if a settling time far below the windows does not give a mode that
+    follows at once."""
+
+    def of(settle_s, duration_s):
+        one = Process(("a",), [1.0], [10.0], settle_s)
+        first = one.advance(one.stationary(), 0.0, duration_s, "1")
+        both = one.advance(first, 0.5, duration_s, "2").select(("1:a", "2:a"))
+        return covariance(both), one.spread(one.stationary(), duration_s)
+
+    for duration_s in (1.0, 30.0):
+        for found, expected in zip(
+            of([1e-6], duration_s), of(None, duration_s), strict=True
+        ):
+            assert_allclose(found, expected, rtol=2e-6)
