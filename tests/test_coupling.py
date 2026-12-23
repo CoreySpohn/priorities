@@ -61,6 +61,7 @@ def make(shape=SHAPE, margin=1, integrations=2, seed=0, share=0.005):
         "row": rng.uniform(0.1, 0.4, exposures),
         "column": rng.uniform(0.1, 0.4, exposures),
         "alternating": rng.uniform(0.1, 0.4, exposures),
+        "level": rng.uniform(0.1, 0.4, exposures),
         "weights": weights,
         "response": rng.normal(size=(*shape, 2)),
         "belief": rng.normal(size=3),
@@ -73,7 +74,13 @@ def make(shape=SHAPE, margin=1, integrations=2, seed=0, share=0.005):
 def build(case, terms="kernel offsets image unknowns"):
     """The law of a case, with only the terms that are named."""
     weights = case["weights"] if case["weights"].shape[1] > 1 else None
-    offsets = ReadOffsets(case["row"], case["column"], case["alternating"], weights)
+    offsets = ReadOffsets(
+        case["row"],
+        case["column"],
+        case["alternating"],
+        weights,
+        case["level"] if "level" in terms else None,
+    )
     return SetLaw(
         case["mean"],
         jnp.zeros(case["mean"].shape, jnp.int32),
@@ -122,6 +129,8 @@ def dense(case, terms="kernel offsets image unknowns"):
             weights = case["weights"][e].reshape(-1, size)
             widths = case["row"][e], case["column"][e], case["alternating"][e]
             shared = sum(w**2 * line for w, line in zip(widths, lines, strict=True))
+            if "level" in terms:
+                shared = shared + case["level"][e] ** 2 * np.ones((size, size))
             block = block + shared * (weights.T @ weights)
         blocks[e][f] = block
     response = 0 * case["response"][..., :1].repeat(3, axis=-1).reshape(-1, 3)
@@ -194,6 +203,8 @@ def score(cases, terms):
         ("offsets image", 0, 2),
         ("kernel offsets unknowns", 1, 2),
         ("kernel offsets image unknowns", 1, 2),
+        ("offsets level unknowns", 0, 2),
+        ("kernel offsets level image unknowns", 1, 2),
     ],
 )
 def test_scoring_equals_the_dense_covariance(terms, margin, integrations):
@@ -208,7 +219,8 @@ def test_scoring_equals_the_dense_covariance(terms, margin, integrations):
     term has an effect of its own at zero strength, or if a score is worse than it says.
     """
     case = make(margin=margin, integrations=integrations)
-    absent = {key: 0 * case[key] for key in ("row", "column", "alternating")}
+    lines = ("row", "column", "alternating", "level")
+    absent = {key: 0 * case[key] for key in lines}
     known = {"root": 0 * case["root"]}
     cases = [case, case | known, case | absent | {"kernel": coupling(0.0)}]
     for case, (found, error, status) in zip(cases, score(cases, terms), strict=True):
@@ -221,6 +233,23 @@ def test_scoring_equals_the_dense_covariance(terms, margin, integrations):
         for got, want in zip(found[1:], rest, strict=True):
             want = want if got.size else got
             np.testing.assert_allclose(got, want, 0, 1e-11 if exact else 1e-7)
+
+
+def test_a_level_alone():
+    """A level that each integration shares, where no row or column has a width.
+
+    The frame is small, so the matrix of all pixels is written out, with bad pixels.
+
+    Fails if the level is shared between integrations or exposures, or takes the place
+    of another offset.
+    """
+    case = make(margin=0, integrations=3, share=0.0)
+    case |= {key: 0 * case[key] for key in ("row", "column", "alternating")}
+    terms = "offsets level unknowns"
+    [(found, error, status)] = score([case], terms)
+    assert status == 0 and error < 1e-14
+    for got, want in zip(found, condition(case, terms), strict=True):
+        np.testing.assert_allclose(got, want, 0, 1e-10)
 
 
 def test_the_stated_error_covers_the_true_one():
@@ -338,11 +367,12 @@ def test_draws_have_the_covariance_that_is_scored():
     exposure, if the noise of the light is not coupled, or if a variance is a width.
     """
     case = make((2, 3, 4))
+    terms = "kernel offsets level image unknowns"
     count = 40_000
 
     @eqx.filter_jit
     def moments(case, key):
-        law = build(case)
+        law = build(case, terms)
         keys = jax.random.split(key, count)
         draws = jax.vmap(law.sample)(keys).reshape(count, -1)
         away = draws - law.center.ravel()
@@ -350,7 +380,7 @@ def test_draws_have_the_covariance_that_is_scored():
 
     found = moments(case, jax.random.key(0))
     middle, variance, mean, spread = map(np.asarray, found)
-    center, covariance, _ = dense(case)
+    center, covariance, _ = dense(case, terms)
     np.testing.assert_allclose(middle.ravel(), center, 1e-12)
     np.testing.assert_allclose(variance.ravel(), covariance.diagonal(), 1e-12)
     width = np.sqrt(covariance.diagonal())

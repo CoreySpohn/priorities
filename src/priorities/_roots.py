@@ -614,7 +614,7 @@ def _read_offsets(inner, offsets, reach, linked):
     exposures, *frame = inner.good.shape
     groups = 1 if linked else exposures
     sets = exposures * offsets.integrations // groups
-    length = sum(frame) + 1
+    length = offsets.count(tuple(frame))
     each = jnp.eye(sets)[:, None, :]
     split = inner.good.size * offsets.integrations
 
@@ -652,6 +652,8 @@ def _read_offsets(inner, offsets, reach, linked):
 
     matrix = jnp.zeros((groups, sets, length, sets, length))
     matrix = add_lines(add_lines(matrix, 0), 1)
-    alternating = jnp.zeros(length).at[-1].set(1.0)
-    matrix = add(matrix, alternating, (), jnp.array([length - 1]))
+    # The offsets that the whole frame sees: the alternating one, and then the level.
+    for at in range(sum(frame), length):
+        whole = jnp.zeros(length).at[at].set(1.0)
+        matrix = add(matrix, whole, (), jnp.array([at]))
     return matrix.reshape(groups, sets * length, sets * length)
