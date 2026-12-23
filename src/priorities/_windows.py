@@ -1,6 +1,7 @@
 """How alike two windows of time are for something that forgets."""
 
 from collections.abc import Callable
+from itertools import pairwise
 
 import jax.numpy as jnp
 from jax import Array
@@ -23,7 +24,7 @@ def _panels() -> list[tuple[float, float]]:
     ends = [0.0, *(2.0**k for k in range(-_HALVINGS, 1))]
     return [
         (low + (high - low) * (1 + side * x) / 2, (high - low) * w / 2)
-        for low, high in zip(ends[:-1], ends[1:], strict=True)
+        for low, high in pairwise(ends)
         for x, w in _GAUSS
         for side in (-1, 1)
     ]

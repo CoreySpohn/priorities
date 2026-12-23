@@ -86,8 +86,8 @@ def test_known_averages(length):
         )
     )
     found = window_correlation(forgets(1.0), np.array([0.0, x]), np.array([x, 2 * x]))
-    # The series stop early. In a long window the time that two of them share for a lag of
-    # one memory is a small difference.
+    # The series stop early. In a long window the time that two of them share for a lag
+    # of one memory is a small difference.
     rtol = 1e-9 if x < 0.1 else 1e-13 * max(1, x / 1e4)
     np.testing.assert_allclose(np.diag(found), alone, rtol=rtol)
     np.testing.assert_allclose(found[0, 1], beside, rtol=rtol)
