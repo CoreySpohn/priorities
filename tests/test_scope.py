@@ -40,7 +40,13 @@ LAWS = {"AbstractLaw", "AbstractDistribution", "Gaussian", "GroupedLaw", "SetLaw
 # What a law is built from or returns.
 PARTS = {"Factor", "GridNoise", "Path", "Process", "ReadOffsets", "Scored"}
 STATUS = {"INACCURATE", "INVALID_VARIANCE"}
-FUNCTIONS = {"to_real", "from_real", "real_log_prob", "window_correlation"}
+FUNCTIONS = {
+    "pixel_root",
+    "to_real",
+    "from_real",
+    "real_log_prob",
+    "window_correlation",
+}
 
 
 def _code_lines(path):
@@ -101,7 +107,7 @@ def test_source_stays_inside_the_line_budget():
 
 
 def test_public_surface_is_laws_records_and_four_functions():
-    """The exports are the laws and their parts, ten records and three free functions.
+    """The exports are the laws and their parts, ten records and four free functions.
 
     Fails if a record, a transform object or a function over per-distribution
     mathematics is added without a decision.
