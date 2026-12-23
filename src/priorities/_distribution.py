@@ -1,6 +1,5 @@
 """The distribution interface and the helpers shared by the scalar records."""
 
-import os
 from abc import abstractmethod
 
 import equinox as eqx
@@ -9,10 +8,6 @@ import jax.numpy as jnp
 from jax import Array
 
 from priorities._law import AbstractLaw
-
-# Read once at import. When on, a distribution evaluated with parameters outside their
-# domain raises through eqx.error_if instead of returning -inf or NaN.
-DEBUG_CHECKS = os.environ.get("PRIORITIES_DEBUG_CHECKS", "0") == "1"
 
 
 class AbstractDistribution(AbstractLaw):
@@ -87,23 +82,6 @@ class AbstractDistribution(AbstractLaw):
             outside their domain.
         """
 
-    def coloured(self, u: Array) -> Array:
-        """Return Gaussian coordinates ``loc + L @ u`` for white coordinates ``u``.
-
-        ``L`` is a factor of the law's covariance ``L @ L.T``. The Jacobian
-        with respect to ``u`` is the same linear map at every point.
-
-        Args:
-            u: Standard normal coordinates of shape ``sample + batch + event``.
-
-        Returns:
-            Coordinates with the same shape in the distribution's domain.
-
-        Raises:
-            NotImplementedError: The distribution has no Gaussian colouring map.
-        """
-        raise NotImplementedError(f"{type(self).__name__} has no colouring map")
-
     @abstractmethod
     def cdf(self, value: Array) -> Array:
         """Map a value to the unit cube of the event shape.
@@ -163,25 +141,6 @@ def is_valid(dist: AbstractDistribution) -> Array:
     low, high = dist.support()
     invalid = jnp.isnan(low) | jnp.isnan(high)
     return ~(invalid.any(-1) if dist.event_dim else invalid)
-
-
-def debug_check(dist: AbstractDistribution, out: Array) -> Array:
-    """Check parameter validity when runtime debugging is enabled.
-
-    Args:
-        dist: Distribution supplying the parameter domain.
-        out: Result to carry the runtime check.
-
-    Returns:
-        The supplied result with the debug check attached when enabled.
-
-    Raises:
-        RuntimeError: Debug checks are enabled and a parameter is invalid.
-    """
-    if DEBUG_CHECKS:
-        message = f"{type(dist).__name__}: parameters outside their domain"
-        out = eqx.error_if(out, ~is_valid(dist), message)
-    return out
 
 
 def draw_spec(dist: AbstractDistribution, shape: tuple[int, ...]):
@@ -254,7 +213,7 @@ def finish(
     """
     inputs = jax.tree.leaves((arg, dist))
     nan = sum(jnp.isnan(x) for x in inputs) > 0
-    out = _mask_fill(is_valid(dist) & inside, debug_check(dist, out), fill)
+    out = _mask_fill(is_valid(dist) & inside, out, fill)
     # Adding typed zeros promotes to the inputs' dtype and keeps weak types.
     return _mask_fill(~nan, out, jnp.nan) + sum(jnp.zeros_like(x) for x in inputs)
 

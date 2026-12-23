@@ -22,7 +22,6 @@ from priorities._law import AbstractLaw
 from priorities._process import Path, Process
 from priorities._records import (
     Beta,
-    HalfNormal,
     LogNormal,
     LogUniform,
     Normal,
@@ -51,7 +50,6 @@ __all__ = [
     "Gaussian",
     "GridNoise",
     "GroupedLaw",
-    "HalfNormal",
     "LogNormal",
     "LogUniform",
     "Mixture",

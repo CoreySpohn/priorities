@@ -19,7 +19,6 @@ DENSITIES = {
     "log_uniform": (lambda p: pr.LogUniform(*p), (0.3, 4.0), 1.1),
     "normal": (lambda p: pr.Normal(*p), (0.7, 1.3), 0.2),
     "log_normal": (lambda p: pr.LogNormal(*p), (0.2, 0.6), 1.4),
-    "half_normal": (lambda p: pr.HalfNormal(*p), (1.7,), 0.9),
     "rayleigh": (lambda p: pr.Rayleigh(*p), (0.8,), 0.6),
     "beta": (lambda p: pr.Beta(*p), (0.867, 3.03), 0.3),
     "truncated_normal": (
