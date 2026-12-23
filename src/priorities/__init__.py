@@ -28,6 +28,7 @@ from priorities._records import (
     Rayleigh,
     Uniform,
 )
+from priorities._roots import pixel_root
 from priorities._set import (
     INACCURATE,
     INVALID_VARIANCE,
@@ -65,6 +66,7 @@ __all__ = [
     "Uniform",
     "__version__",
     "from_real",
+    "pixel_root",
     "real_log_prob",
     "to_real",
     "window_correlation",
