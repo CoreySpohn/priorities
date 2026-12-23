@@ -22,7 +22,7 @@ def _seconds(value, *, signed=False):
 
 
 def _root(variance):
-    """Keep derivatives in process parameters finite at zero time."""
+    """Square root whose derivative stays finite where the variance is zero."""
     zero = variance == 0
     return jnp.where(zero, 0.0, jnp.sqrt(jnp.where(zero, 1.0, variance)))
 

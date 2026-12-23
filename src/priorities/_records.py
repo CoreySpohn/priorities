@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.custom_derivatives import SymbolicZero
-from jax.scipy.special import betainc, betaln, erf, erfinv, ndtr, ndtri
+from jax.scipy.special import betainc, betaln, ndtr, ndtri
 
 from priorities._distribution import (
     AbstractDistribution,
@@ -23,7 +23,6 @@ from priorities._distribution import (
 )
 
 _LOG_SQRT_2PI = 0.5 * math.log(2 * math.pi)
-_SQRT_2 = math.sqrt(2.0)
 
 
 class Uniform(AbstractDistribution):
@@ -136,26 +135,18 @@ class Normal(AbstractDistribution):
         out = -0.5 * z**2 - jnp.log(self.scale) - _LOG_SQRT_2PI
         return finish(self, out, value, fill=-jnp.inf)
 
-    def coloured(self, u: Array) -> Array:
-        """Return ``loc + scale * u``, broadcasting over the parameter shapes.
-
-        Args:
-            u: Standard-normal draws.
-
-        Returns:
-            The draws mapped onto this distribution.
-        """
+    def _coloured(self, u: Array) -> Array:
         return self.loc + self.scale * u
 
     def sample(self, key, sample_shape=()):
         noise = jax.random.normal(key, *draw_spec(self, sample_shape))
-        return finish(self, self.coloured(noise))
+        return finish(self, self._coloured(noise))
 
     def cdf(self, value):
         return finish(self, ndtr((value - self.loc) / self.scale), value)
 
     def icdf(self, q):
-        return quantile(self, self.coloured(ndtri(q)), q)
+        return quantile(self, self._coloured(ndtri(q)), q)
 
 
 class LogNormal(AbstractDistribution):
@@ -206,41 +197,6 @@ class LogNormal(AbstractDistribution):
 
     def icdf(self, q):
         return quantile(self, jnp.exp(self.loc + self.scale * ndtri(q)), q)
-
-
-class HalfNormal(AbstractDistribution):
-    """Distribution of ``|x|`` for a zero-mean normal ``x``, on ``[0, inf)``.
-
-    Attributes:
-        scale: Standard deviation of the underlying normal, positive.
-        event_dim: Zero event axes.
-        bounds: Bounded below at zero.
-        has_icdf: Supports an inverse CDF.
-    """
-
-    scale: Array = eqx.field(converter=as_float)
-    event_dim: ClassVar[int] = 0
-    bounds: ClassVar[str] = "lower"
-    has_icdf: ClassVar[bool] = True
-
-    def support(self):
-        return bounded(self, self.scale > 0, 0.0, jnp.inf)
-
-    def log_prob(self, value):
-        z = jnp.maximum(value, 0.0) / self.scale
-        out = math.log(2.0) - 0.5 * z**2 - jnp.log(self.scale) - _LOG_SQRT_2PI
-        return finish(self, out, value, value >= 0, -jnp.inf)
-
-    def sample(self, key, sample_shape=()):
-        noise = jax.random.normal(key, *draw_spec(self, sample_shape))
-        return finish(self, self.scale * jnp.abs(noise))
-
-    def cdf(self, value):
-        z = jnp.maximum(value, 0.0) / self.scale
-        return finish(self, erf(z / _SQRT_2), value)
-
-    def icdf(self, q):
-        return quantile(self, self.scale * _SQRT_2 * erfinv(q), q)
 
 
 class Rayleigh(AbstractDistribution):
