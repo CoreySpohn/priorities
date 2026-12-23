@@ -197,3 +197,15 @@ def test_window_bounds():
             path.window(start, stop)
     assert_array_equal(path.window(0.0, 0.0), path.window(2.0**-100, 0.4 * TICK))
     assert_array_equal(path.window(0.0, TICK), path.window(1.2e-14, 0.6 * TICK))
+
+
+@pytest.mark.parametrize("settle_s", (None, (700.0,)))
+def test_a_window_is_the_mean_of_its_parts(settle_s):
+    """Fails if a split of the tree does not keep what its cell held."""
+    path = Process(("a",), [1.0], [2e4], settle_s).path(jax.random.key(1))
+    edges = jnp.array([-3e3, 17.5, 9e3])
+    first, second = jax.vmap(path.window)(edges[:-1], edges[1:])[:, 0]
+    whole = path.window(edges[0], edges[-1])[0]
+    widths = jnp.diff(edges)
+    mean = (widths[0] * first + widths[1] * second) / widths.sum()
+    assert_allclose(whole, mean, atol=1e-13, rtol=0)
