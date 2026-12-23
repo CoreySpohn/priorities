@@ -711,7 +711,7 @@ class Scored(eqx.Module):
         if not isinstance(status, tuple | list):
             status = (status,) * len(data)
         words = [
-            jnp.broadcast_to(_as_words(each), one.mean.shape)
+            jnp.broadcast_to(as_status(each), one.mean.shape)
             for each, one in zip(status, laws, strict=True)
         ]
         if any(self._solve.coupled):
