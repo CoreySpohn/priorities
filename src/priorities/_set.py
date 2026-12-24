@@ -366,14 +366,16 @@ class SetLaw(AbstractLaw):
                 reach = couple_transposed(used[..., None] * 1.0, taps * 1.0, grid)
                 return reach[..., 0] > 0
 
-            # A finite value behind a share of zero stays, for the slope in that share.
             near, read = fed(jnp.ones_like(noise.kernel)), fed(noise.kernel != 0)
 
-            def keep(charge):
-                return jnp.where(read | (near & jnp.isfinite(charge)), charge, 0.0)
+            def keep(charge, sound):
+                # A sound value behind a share of zero moves the slopes in that share.
+                sound = sound & jnp.isfinite(charge)
+                return jnp.where(read | (near & sound), charge, 0.0)
 
-            image = None if image is None else keep(image)
-            clean = keep(noise.before), jnp.where(used, noise.after, 0.0)
+            image = None if image is None else keep(image, True)
+            before = keep(noise.before, noise.before >= 0)
+            clean = before, jnp.where(used, noise.after, 0.0)
             noise = eqx.tree_at(lambda noise: (noise.before, noise.after), noise, clean)
         if noise.offsets is not None and noise.offsets.weights is not None:
             weights = jnp.where(used[:, None], noise.offsets.weights, 0.0)

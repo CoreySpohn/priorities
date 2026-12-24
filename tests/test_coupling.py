@@ -360,10 +360,12 @@ def test_an_unknown_charge_must_not_reach_a_recorded_pixel():
     # The kernel gives the pixel one row and one column further on a share of zero.
     corner = around.copy()
     corner[0, 1, 3] = 0
-    wanted, *_ = run(1.0, corner)
+    wanted, _, kept, _ = run(1.0, corner)
+    assert np.isfinite(wanted) and np.isfinite(kept).all()
     for charge in (np.nan, -0.1):
-        got, word, *_ = run(charge, corner)
-        assert got == wanted and word == 0
+        got, word, same, slope = run(charge, corner)
+        assert got == wanted and word == 0 and slope == 0
+        np.testing.assert_array_equal(same, kept)
 
 
 def test_an_error_that_is_no_number_refuses_the_score(monkeypatch):
