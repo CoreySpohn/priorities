@@ -80,6 +80,8 @@ class Process(eqx.Module):
 
     Use 64-bit values throughout. The modes have independent innovations, even when the
     incoming belief couples their current values. Infinite memory gives a constant.
+    A time may be 1e12 times as long as a memory. Beyond that the noise of the state at
+    its end is lost, and that of the mean over it stays right.
     """
 
     names: tuple[str, ...] = eqx.field(static=True, converter=tuple)
