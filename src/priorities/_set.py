@@ -1,9 +1,9 @@
 """One Gaussian law for a set of exposures that share unknowns.
 
 ``SetLaw`` is linear in its unknowns, so its density is a Gaussian. The noise and the
-unknown of each pixel are whitened first, by a root from ``_roots``. The unknowns that
-many pixels share are a likelihood ``Factor`` in whitened pixels, and ``Gaussian.given``
-integrates them out. No matrix over pixels is ever formed.
+unknown patterns are whitened first, by a root from ``_roots``. The unknowns that many
+pixels share are a likelihood ``Factor`` in whitened pixels, and ``Gaussian.given``
+integrates them out. A matrix over pixels is formed for patterns with a grain only.
 
 Without a coupling between pixels everything here is exact. With one, the root leaves
 out links between pixels that are far apart. The covariance itself is cheap to apply, so
@@ -33,7 +33,9 @@ from jax import Array
 
 from priorities._gaussian import Factor, Gaussian, _log_volume
 from priorities._law import AbstractLaw
+from priorities._patterns import Patterns, as_patterns, moved
 from priorities._roots import (
+    _GrainRoot,
     couple,
     couple_transposed,
     in_batches,
@@ -249,16 +251,17 @@ class SetLaw(AbstractLaw):
 
     The data of exposure ``e`` are
 
-    ``mean[e] + response[e] @ u[reads[e]] + image[e] * s + noise``
+    ``mean[e] + response[e] @ u[reads[e]] + image[e] + noise``
 
-    where ``u`` are a few unknowns with the joint ``belief``, and ``s`` is one standard
-    normal value per pixel that all the exposures share. Both are integrated out, once
+    where ``u`` are a few unknowns with the joint ``belief``, and ``image`` is light in
+    unknown :class:`Patterns` that the exposures share: in the simplest case one
+    standard normal value per pixel times a known size. Both are integrated out, once
     for the whole set. A calibration, a drift and a star image differ only in their
     prior and in which exposures read them.
 
-    A ``kernel`` in the noise couples ``image[e] * s`` and the noise of the light. But
-    ``mean`` and ``response`` are always those of the recorded data. Whoever gives them
-    couples them, light from outside the frame included.
+    A ``kernel`` in the noise couples ``image`` and the noise of the light. But ``mean``
+    and ``response`` are always those of the recorded data. Whoever gives them couples
+    them, light from outside the frame included.
 
     The unknowns are departures from the values at which the model was evaluated, so
     ``mean`` is the model at ``u = 0``. That point must not depend on the data.
@@ -283,9 +286,10 @@ class SetLaw(AbstractLaw):
             on the parameters of a fit, the density and its derivatives follow them.
             Usual are the variances of the model tried, which do, and the values of
             the last fit, held fixed, which do not.
-        image: Response to the unknown of each pixel, in its prior widths, same shape
-            as ``noise.before``, or None. The unknown is not part of ``belief``, so
-            exposures that share one must be in one law.
+        image: The :class:`Patterns`, or None. An array stands for one pattern in which
+            each pixel has a value for itself. Their size has the shape of
+            ``noise.before``. The unknowns are not part of ``belief``, so exposures that
+            share a pattern must be in one law.
         response: Derivative of the mean, shape ``(E, ny, nx, K)``.
         belief: What is believed about the unknowns. It may name more than are read.
         reads: For each exposure, the ``K`` positions in ``belief.names`` that the
@@ -296,7 +300,7 @@ class SetLaw(AbstractLaw):
     mean: Array = eqx.field(converter=as_float_leaf)
     status: Array = eqx.field(converter=as_status)
     noise: GridNoise
-    image: Array | None = eqx.field(converter=optional(as_float_leaf))
+    image: Patterns | None = eqx.field(converter=as_patterns)
     response: Array = eqx.field(converter=as_float_leaf)
     belief: Gaussian
     reads: tuple[tuple[int, ...], ...] = eqx.field(
@@ -320,8 +324,14 @@ class SetLaw(AbstractLaw):
         grid = self.noise.before.shape
         if grid not in grids:
             raise ValueError(f"noise.before has shape {grid}, and mean {shape}")
-        if self.image is not None and self.image.shape != grid:
-            raise ValueError(f"image has shape {self.image.shape}, not {grid}")
+        if self.image is not None:
+            if self.image.size.shape != grid:
+                raise ValueError(f"image has shape {self.image.size.shape}, not {grid}")
+            if self.image.free is not None and self.noise.kernel is not None:
+                raise ValueError(
+                    "a pattern of unknown size cannot be left out where neighboring "
+                    "pixels are coupled: give it a size, as a column of loads"
+                )
         if self.response.ndim != 4 or self.response.shape[:3] != shape:
             raise ValueError(f"response must be {shape} + (K,): {self.response.shape}")
         offsets = self.noise.offsets
@@ -358,17 +368,18 @@ class SetLaw(AbstractLaw):
 
         What they hold there may be anything. It must not spoil a pixel nearby.
         """
-        noise, image = self.noise, self.image
+        noise, image, fed = self.noise, self.image, used
         if noise.kernel is not None:
             any_share = jnp.ones_like(noise.kernel)
             grid = noise.before.shape[1:]
             fed = couple_transposed(used[..., None] * 1.0, any_share, grid)[..., 0] > 0
-            image = None if image is None else jnp.where(fed, image, 0.0)
             clean = jnp.where(fed, noise.before, 0.0), jnp.where(used, noise.after, 0.0)
             noise = eqx.tree_at(lambda noise: (noise.before, noise.after), noise, clean)
         if noise.offsets is not None and noise.offsets.weights is not None:
             weights = jnp.where(used[:, None], noise.offsets.weights, 0.0)
             noise = eqx.tree_at(lambda noise: noise.offsets.weights, noise, weights)
+        if image is not None:
+            image = replace(image, size=jnp.where(fed, image.size, 0.0))
         return noise, image
 
     @property
@@ -378,22 +389,30 @@ class SetLaw(AbstractLaw):
 
     @property
     def variance(self) -> Array:
-        """Variance of each pixel, unknowns included, shape ``(E, ny, nx)``."""
+        """Variance of each pixel, unknowns included, shape ``(E, ny, nx)``.
+
+        A pattern of unknown size adds nothing to it, since it has no variance.
+        """
         shared = jnp.sum(self._respond(self.belief.root) ** 2, axis=-1)
         noise, image = self._reaching(self._predicted)
         total = noise.variance + shared
         if image is None:
             return total
         if noise.kernel is None:
-            return total + jnp.where(self._predicted, image, 0.0) ** 2
-        return total + noise._read(image**2, noise.kernel**2)
+            return total + image.variance
+        # What a pixel reads is a sum over near ones, which a grain makes alike.
+        for step, both in image.alike(noise.kernel.shape):
+            share = noise.kernel * moved(noise.kernel, [-n for n in step])
+            total = total + noise._read(both, share)
+        return total
 
     def sample(self, key: Array) -> Array:
         """Draw the data of all exposures, with the unknowns drawn once.
 
-        The value per pixel behind ``image`` is drawn anew at every call. It is not part
-        of ``belief``, so a known belief does not fix it. To draw two sets that share a
-        star image, put that image into ``mean``.
+        The patterns behind ``image`` are drawn anew at every call. They are not part of
+        ``belief``, so a known belief does not fix them. To draw two sets that share a
+        star image, put that image into ``mean``. Of a pattern of unknown size a draw
+        holds nothing.
 
         Args:
             key: PRNG key.
@@ -402,9 +421,15 @@ class SetLaw(AbstractLaw):
             Data of shape ``(E, ny, nx)``.
         """
         shared, single, noise = jax.random.split(key, 3)
+        image = self._reaching(self._predicted)[1]
+        light = 0.0 if image is None else image.sample(single)
+        return self._drawn(light, shared, noise)
+
+    def _drawn(self, light, shared, noise) -> Array:
+        """Draw data with this light behind ``image``, from keys for all the rest."""
         unknowns = self.belief.sample(shared)
         data = self.mean + self._respond(unknowns[:, None])[..., 0]
-        law, image = self._reaching(self._predicted)
+        law, _ = self._reaching(self._predicted)
 
         def normal(key, shape=data.shape):
             return jax.random.normal(key, shape, data.dtype)
@@ -419,13 +444,45 @@ class SetLaw(AbstractLaw):
             shape = (len(data), offsets.integrations, offsets.count(frame))
             values = normal(lines, shape)[..., None]
             data = data + law.offsets.images(values, frame)[..., 0]
-        light = 0.0 if image is None else image * normal(single, image.shape[1:])
         if law.kernel is None:
             total = jnp.where(self._predicted, law.before + law.after, 1.0)
             return data + light + draw(noise, total)
         early, late = jax.random.split(noise)
         light = law._read(light + draw(early, law.before), law.kernel)
         return data + light + draw(late, law.after)
+
+    def imagine(self, data, status, key: Array, count: int) -> tuple["Scored", Array]:
+        """Draw the patterns behind ``image`` as they may be, given data.
+
+        A pattern of the law has a standard deviation of one in every pixel. The mean
+        square of these draws says how large the light is that the data hold, over the
+        size that the law gives it, and they show how near pixels go together. Where
+        data say nothing a draw is one from before the data.
+
+        Args:
+            data: Recorded data, as :meth:`given` takes them.
+            status: As there.
+            key: PRNG key.
+            count: Number of draws.
+
+        Returns:
+            The score of the data, and the patterns ``(count, M, ny, nx)``.
+        """
+        scored = self.given(data, status)
+        seen = self._predicted & ~is_unknown(jnp.broadcast_to(status, self.mean.shape))
+        image = self._reaching(self._predicted)[1]
+        first, *keys = jax.random.split(key, 3)
+        white = jax.random.normal(first, (image.unknowns, count), image.size.dtype)
+        light = jnp.moveaxis(image.shine(white), -1, 0)
+        keys = [jax.random.split(each, count) for each in keys]
+        drawn = jax.vmap(self._drawn, out_axes=-1)(light, *keys)
+        # What a draw of everything lacks to be the data, carried back to the patterns.
+        lacks = jnp.where(seen[..., None], data[..., None] - drawn, 0.0)
+        back = scored.solve(lacks)
+        kernel = self.noise.kernel
+        if kernel is not None:
+            back = couple_transposed(back, kernel, image.size.shape[1:])
+        return scored, image.unfold(white + image.collect(back))
 
     def log_prob(self, value: Array) -> Array:
         """Return the log density of data, all of them good.
@@ -490,8 +547,9 @@ class SetLaw(AbstractLaw):
         units = jnp.eye(len(self.belief.names), dtype=self.mean.dtype)
         changes = self._respond(units[:, read])
         whiten = pixels.whiten
-        coupled = noise.kernel is not None
-        rows = in_batches(whiten, changes, used.size) if coupled else whiten(changes)
+        rows = whiten(changes)
+        if noise.kernel is not None or isinstance(pixels, _GrainRoot):
+            rows = in_batches(whiten, changes, used.size)
         miss = whiten((data - self.mean)[..., None]).ravel()
         return pixels, rows, miss, used, reason, broken
 
@@ -670,10 +728,11 @@ class _Solve(eqx.Module):
             raise ValueError(
                 f"expected images of shapes {shapes} + (n,) with one n, got {got}"
             )
-        if not any(self.coupled):
+        grained = any(isinstance(p, _GrainRoot) for p in self.pixels)
+        if not any(self.coupled) and not grained:
             return self._apply(images)
 
-        # Pixels that are coupled need many passes over every image.
+        # Pixels that are linked need many passes over every image.
         def apply(rows):
             return _in_rows(self._apply(_in_stacks(rows, shapes)[0]))
 
@@ -706,6 +765,14 @@ class Scored(eqx.Module):
     belief: Gaussian
     error: Array
     _solve: _Solve
+
+    @property
+    def counts(self) -> Array:
+        """Values that were scored in each group of pixels.
+
+        They are the recorded ones, less those that patterns of unknown size take.
+        """
+        return jnp.stack([root.count for root in self._solve.pixels])
 
     def rescore(self, law: "SetLaw | GroupedLaw", data, status) -> "Scored":
         """Score another mean with the factorization of this score.
