@@ -46,6 +46,7 @@ FUNCTIONS = {
     "from_real",
     "real_log_prob",
     "correlation",
+    "product_correlation",
     "window_correlation",
 }
 
@@ -108,8 +109,8 @@ def test_source_stays_inside_the_line_budget():
     assert sum(_code_lines(path) for path in counted) <= LINE_BUDGET
 
 
-def test_public_surface_is_laws_records_and_six_functions():
-    """The exports are the laws and their parts, ten records and six free functions.
+def test_public_surface_is_laws_records_and_seven_functions():
+    """The exports are the laws and their parts, ten records and seven free functions.
 
     Fails if a record, a transform object or a function over per-distribution
     mathematics is added without a decision.

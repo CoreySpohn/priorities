@@ -43,38 +43,138 @@ def _panels() -> list[tuple[float, float]]:
 
 
 PLACES, WEIGHTS = zip(*_panels(), strict=True)
-# (-1)**k / (k + 1)!, the series of fade, highest power first.
-_SERIES = [(-1) ** k / math.factorial(k + 1) for k in range(16, -1, -1)]
 
 
-def fade(z):
-    """Mean of ``exp(-y)`` for y between 0 and z."""
-    small = z < 0.5
-    safe = jnp.where(small, 1.0, z)
-    series = jnp.polyval(jnp.asarray(_SERIES), jnp.where(small, z, 0.0))
-    return jnp.where(small, series, -jnp.expm1(-safe) / safe)
+def _ascending(rates):
+    """Put arrays in order, place by place. Slopes stay right where two are equal."""
+    rates = list(rates)
+    for last in range(len(rates) - 1, 0, -1):
+        for i in range(last):
+            low, high = rates[i], rates[i + 1]
+            rates[i], rates[i + 1] = jnp.minimum(low, high), jnp.maximum(low, high)
+    return rates
 
 
-def fade_between(a, b):
-    """Mean of ``exp(-y)`` for y between a and b, in any order."""
-    # Both slopes are right where a equals b. With abs they would not be: its slope is
-    # one at zero.
-    low, high = jnp.minimum(a, b), jnp.maximum(a, b)
-    return jnp.exp(-low) * fade(high - low)
+def fade(*rates):
+    """Integral of ``exp(-sum(u * rates))`` over all ``u >= 0`` with ``sum(u) < 1``.
+
+    With one rate it is the mean of ``exp(-y)`` for ``y`` between 0 and it. The rates
+    are zero or more, in any order, and may be equal.
+    """
+    return _fade(_ascending(rates))
 
 
-def fade_twice(a, b):
-    """Integral of ``exp(-(u*a + v*b))`` over the triangle ``u + v < 1``."""
-    low, high = jnp.minimum(a, b), jnp.maximum(a, b)
-    small = high < 0.5
-    x, y = jnp.where(small, a, 0.0), jnp.where(small, b, 0.0)
-    total, sums, power = 0.5, 1.0, 1.0
-    for k in range(1, 17):
-        power = power * y
-        sums = sums * x + power
-        total = total + (-1) ** k * sums / math.factorial(k + 2)
-    safe = jnp.where(small, 1.0, high)
-    return jnp.where(small, total, (fade(low) - fade_between(low, high)) / safe)
+def fade_between(*rates):
+    """The same over ``sum(u) = 1``. With two rates: the mean of ``exp(-y)`` between."""
+    return _fade_between(_ascending(rates))
+
+
+def _fade_between(rates):
+    lowest, *others = rates
+    stays = jnp.exp(-lowest)
+    return stays * _fade([rate - lowest for rate in others]) if others else stays
+
+
+def _fade(rates):
+    highest, count = rates[-1], len(rates)
+    small = highest < 1.0
+    # The sums of all products of k rates, for the first rate, the first two and so on.
+    near = [jnp.where(small, rate, 0.0) for rate in rates]
+    sums, total = [1.0] * count, 1.0 / math.factorial(count)
+    for k in range(1, 21):
+        before = 0.0
+        for i, rate in enumerate(near):
+            before = sums[i] = before + rate * sums[i]
+        total = total + (-1) ** k / math.factorial(k + count) * before
+    safe = jnp.where(small, 1.0, highest)
+    if count == 1:
+        rest = -jnp.expm1(-safe)
+    else:
+        rest = _fade(rates[:-1]) - _fade_between(rates)
+    return jnp.where(small, total, rest / safe)
+
+
+def _chains(decay, rates, widths):
+    """Return what a kick leaves after a time, for each part of a chain of decays.
+
+    A kick decays with a first rate and feeds a value that decays with a second one, and
+    so on. After ``v`` seconds the first has kept ``exp(-p * v)``, and the second holds
+    the integral of ``exp(-p * u - q * (v - u))`` over ``u`` from 0 to ``v``.
+
+    Args:
+        decay: ``fade_between`` for the end of the time, ``fade`` for the mean over it.
+        rates: The rates in a row, shape ``(n, ...)``.
+        widths: The time, of a shape that broadcasts with ``(...)``.
+
+    Returns:
+        A list. Entry ``k`` has shape ``(n - k, ...)`` and holds the chains of ``k + 1``
+        rates, by the first of them.
+    """
+    steps, count = rates * widths, len(rates)
+    return [
+        widths**k * decay(*(steps[i : count - k + i] for i in range(k + 1)))
+        for k in range(count)
+    ]
+
+
+def _follow(row, chains):
+    """Carry each part of a chain on, over a time after the one of ``row``."""
+    return [
+        sum(row[i] * chains[j - i][i] for i in range(j + 1)) for j in range(len(row))
+    ]
+
+
+def window_chains(rates, start_s, stop_s):
+    """Average what a kick leaves over two windows, the second time being the later one.
+
+    Two windows are cut at their edges into the time of the one that starts first, the
+    time in the middle, which both or neither of them hold, and the time of the one that
+    ends last. Between two such pieces the averages are products, so no digit is lost
+    for windows of any length and at any distance.
+
+    Args:
+        rates: The rates of a chain, shape ``(n, ...)``, as in :func:`_chains`.
+        start_s: Start of each window, shape ``(E,)``.
+        stop_s: End of each window, at its start or later, shape ``(E,)``.
+
+    Returns:
+        One array ``(..., E, E)`` for the chain of the first rate, one for that of the
+        first two and so on, with the window of the earlier time first. Two times in the
+        other order count as zero, so the average of a function of their distance is the
+        sum of this and its transpose.
+    """
+    rates = jnp.asarray(rates)[..., None, None]
+    start, stop = as_float(start_s), as_float(stop_s)
+    a, b, c, d = start[:, None], stop[:, None], start, stop
+    begun, ended = jnp.maximum(a, c), jnp.minimum(b, d)
+    opening = jnp.minimum(begun, ended) - jnp.minimum(a, c)
+    middle = jnp.abs(ended - begun)
+    closing = jnp.maximum(b, d) - jnp.maximum(begun, ended)
+    # The share of the first window in each piece. An instant lies in one of them.
+    instant, early = a == b, a <= c
+    length = jnp.where(instant, 1.0, b - a)
+    shared = jnp.where(begun <= ended, middle, 0.0)
+    first = jnp.where(instant, early, early * opening / length)
+    both = jnp.where(instant, ~early & (a < d), shared / length)
+    last = jnp.where(instant, ~early & (a >= d), (b >= d) * closing / length)
+    # The shares of the second window are the same table, read the other way.
+    inside, after = both.T, last.T
+
+    pieces = jnp.stack((opening, middle, closing))
+    axes = (3,) + (1,) * (rates.ndim - 3)
+    means = _chains(fade, rates[:, None], pieces.reshape(*axes, *middle.shape))
+    left, held, right = ([one[:, k] for one in means] for k in range(3))
+    waited = _follow([one[0] for one in left], _chains(fade_between, rates, middle))
+    through = _follow([one[0] for one in left], held)
+    begin = [first * x + both * y[0] for x, y in zip(waited, held, strict=True)]
+    end = _follow(begin, right)
+    out = []
+    for k in range(len(rates)):
+        same = middle**k * fade(*rates[: k + 1] * middle, jnp.zeros(()))
+        out.append(after * end[k] + inside * (first * through[k] + both * same))
+    # Two instants at one time have half of the average on either side.
+    out[0] = out[0] + 0.5 * (instant & instant.T & (a == c))
+    return out
 
 
 def correlation(lag_s: Array, tau_s: Array, settle_s: Array | None = None) -> Array:
@@ -101,6 +201,50 @@ def correlation(lag_s: Array, tau_s: Array, settle_s: Array | None = None) -> Ar
     return jnp.exp(-a) + a * fade_between(a, b)
 
 
+def product_correlation(
+    tau_s: Array, settle_s: Array | None, start_s: Array, stop_s: Array
+) -> Array:
+    """Average the product of the correlations of two histories over two windows.
+
+    Light is quadratic in a field, so the part of it that two drifting values make
+    together is alike between two exposures by this much. It is not the product of two
+    averages, which for a window of ten memories is too small by a factor of 2.9.
+
+    A history is one piece of a :class:`~priorities.Process`: it forgets with its
+    memory, and with a settling time it follows what forgets with that delay. The answer
+    is a closed form, right to rounding for windows of any length and place: they may
+    touch, overlap, be equal, or be instants. Memory and settling time may be equal.
+
+    Args:
+        tau_s: Memories of the two histories in seconds, shape ``(..., 2)``. Infinite
+            for a constant, which leaves the correlation of the other one.
+        settle_s: Their settling times in the same way, zero for a history that follows
+            at once, or None where all do.
+        start_s: Start of each window in seconds, shape ``(E,)``.
+        stop_s: End of each window, at its start or later, shape ``(E,)``.
+
+    Returns:
+        Averages, shape ``(..., E, E)``.
+    """
+    one, other = jnp.moveaxis(1 / as_float(tau_s), -1, 0)
+    if settle_s is None:
+        total = window_chains([one + other], start_s, stop_s)[0]
+        return total + jnp.swapaxes(total, -1, -2)
+    settle = jnp.moveaxis(as_float(settle_s), -1, 0)
+    at_once = settle == 0
+    faster = jnp.where(at_once, 1.0, 1 / jnp.where(at_once, 1.0, settle))
+    share = jnp.where(at_once, 0.0, jnp.stack((one, other)))[..., None, None]
+    # With the rates q of memory and p of settling, the correlation of a history is
+    # exp(-q t) and q times the chain of q and p. In a product either q may give way to
+    # its p first, and the part in which both have done so is a sum over the two orders.
+    ends = one + other, faster.sum(0)
+    turned = jnp.stack((faster[0] + other, one + faster[1]))
+    chain = jnp.stack(jnp.broadcast_arrays(ends[0], turned, ends[1]))
+    x, y, z = window_chains(chain, start_s, stop_s)
+    total = x[0] + jnp.sum(share * y, 0) + share[0] * share[1] * jnp.sum(z, 0)
+    return total + jnp.swapaxes(total, -1, -2)
+
+
 def window_correlation(
     correlation: Callable[[Array], Array], start_s: Array, stop_s: Array
 ) -> Array:
@@ -112,13 +256,9 @@ def window_correlation(
 
         window_correlation(lambda lag_s: jnp.exp(-lag_s / tau_s), start_s, stop_s)
 
-    For a value that also follows with a delay, pass :func:`correlation` with its
-    settling time, or ``Process.correlation``.
-
-    **A product of two histories** has the product of their two functions, and its
-    average is not the product of two averages. Light is quadratic in a field, and for
-    the light of a field that changes that product is too small: by 2.9 in the variance
-    at a window of ten memories.
+    This takes 2,460 values of the function for each pair of windows. Where it is the
+    product of two of :func:`correlation`, as for the light of a drift,
+    :func:`product_correlation` is exact and far quicker.
 
     Args:
         correlation: Takes lags in seconds, all positive, and returns an array whose

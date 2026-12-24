@@ -16,7 +16,6 @@ from priorities._windows import (
     correlation,
     fade,
     fade_between,
-    fade_twice,
 )
 
 
@@ -151,13 +150,13 @@ class Process(eqx.Module):
             size = (
                 self.sigma * jnp.sqrt(1 + self.settle_s / self.tau_s) * safe_sqrt(2 * b)
             )
-            near, far = fade_between(a, b), fade_twice(a, b)
+            near, far = fade_between(a, b), fade(a, b)
             stays, seen = jnp.exp(-a), fade(a)
             flow = _table([[stays + a * near, a * near], [-b * near, stays - b * near]])
             mean = _table([[seen + a * far, a * far], [-b * far, seen - b * far]])
             follow = fade_between(each, at)
             lead = jnp.exp(-each) - at * follow
-            rows = [places * follow, lead, places**2 * fade_twice(each, at)]
+            rows = [places * follow, lead, places**2 * fade(each, at)]
             root = _lower(rows, weights)
             # The root is that of (mode / a, lead, mean mode / a), which stay apart
             # also over a short time. The mean lead is what the mode has moved, / a.
@@ -278,7 +277,7 @@ class Process(eqx.Module):
         else:
             a = (duration / self.settle_s)[:, None]
             each = a * places
-            twice = fade_twice(each, at)
+            twice = fade(each, at)
             kick, area = each * fade_between(each, at), a * places**2 * twice
             moved, order = jnp.vstack((-each * at * twice, kick)), 2
             power = power * (1 + self.settle_s / self.tau_s)
