@@ -4,7 +4,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
-from priorities._distribution import AbstractDistribution
+from priorities._distribution import AbstractDistribution, at_one_precision
 
 
 def _check_bounds(dist: AbstractDistribution) -> str:
@@ -29,6 +29,7 @@ def to_real(dist: AbstractDistribution, value: Array) -> Array:
         Unconstrained coordinates of the shape of ``value``.
     """
     bounds = _check_bounds(dist)
+    dist, value = at_one_precision(dist, value)
     low, high = dist.support()
     if bounds == "real":
         return value
@@ -54,6 +55,7 @@ def from_real(dist: AbstractDistribution, x: Array) -> tuple[Array, Array]:
         over the event axis when the distribution has one.
     """
     bounds = _check_bounds(dist)
+    dist, x = at_one_precision(dist, x)
     low, high = dist.support()
     if bounds == "real":
         value, log_volume = x, jnp.zeros_like(x)

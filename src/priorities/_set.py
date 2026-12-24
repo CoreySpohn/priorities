@@ -20,7 +20,8 @@ from operator import add, index
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from hwoutils.leaves import optional
+from hwoutils.leaves import as_float_leaf, optional
+from hwoutils.numerics import safe_sqrt
 from hwoutils.status import (
     INACCURATE,
     INVALID_VARIANCE,
@@ -30,10 +31,8 @@ from hwoutils.status import (
 )
 from jax import Array
 
-from priorities._distribution import as_float
 from priorities._gaussian import Factor, Gaussian, _log_volume
 from priorities._law import AbstractLaw
-from priorities._process import _root
 from priorities._roots import (
     couple,
     couple_transposed,
@@ -75,11 +74,11 @@ class ReadOffsets(eqx.Module):
             share, shape ``(E,)``. None for no such offset, which costs less.
     """
 
-    row: Array = eqx.field(converter=as_float)
-    column: Array = eqx.field(converter=as_float)
-    alternating: Array = eqx.field(converter=as_float)
-    weights: Array | None = eqx.field(default=None, converter=optional(as_float))
-    level: Array | None = eqx.field(default=None, converter=optional(as_float))
+    row: Array = eqx.field(converter=as_float_leaf)
+    column: Array = eqx.field(converter=as_float_leaf)
+    alternating: Array = eqx.field(converter=as_float_leaf)
+    weights: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
+    level: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
 
     def count(self, frame: tuple[int, int]) -> int:
         """Return the number of offsets of one integration of a frame ``(ny, nx)``."""
@@ -190,9 +189,9 @@ class GridNoise(eqx.Module):
         offsets: Offsets that lines of pixels share, added after the coupling, or None.
     """
 
-    before: Array = eqx.field(converter=as_float)
-    after: Array = eqx.field(converter=as_float)
-    kernel: Array | None = eqx.field(default=None, converter=optional(as_float))
+    before: Array = eqx.field(converter=as_float_leaf)
+    after: Array = eqx.field(converter=as_float_leaf)
+    kernel: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
     offsets: ReadOffsets | None = None
 
     def __check_init__(self):
@@ -294,11 +293,11 @@ class SetLaw(AbstractLaw):
             exposure that reads fewer unknowns has columns of zeros. Integers, static.
     """
 
-    mean: Array = eqx.field(converter=as_float)
+    mean: Array = eqx.field(converter=as_float_leaf)
     status: Array = eqx.field(converter=as_status)
     noise: GridNoise
-    image: Array | None = eqx.field(converter=optional(as_float))
-    response: Array = eqx.field(converter=as_float)
+    image: Array | None = eqx.field(converter=optional(as_float_leaf))
+    response: Array = eqx.field(converter=as_float_leaf)
     belief: Gaussian
     reads: tuple[tuple[int, ...], ...] = eqx.field(
         static=True,
@@ -411,7 +410,7 @@ class SetLaw(AbstractLaw):
             return jax.random.normal(key, shape, data.dtype)
 
         def draw(key, variance):
-            return _root(variance) * normal(key, variance.shape)
+            return safe_sqrt(variance) * normal(key, variance.shape)
 
         if law.offsets is not None:
             noise, lines = jax.random.split(noise)

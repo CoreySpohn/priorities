@@ -7,8 +7,6 @@ from itertools import pairwise
 import jax.numpy as jnp
 from jax import Array
 
-from priorities._distribution import as_float
-
 _HALVINGS = 40  # tol: algorithm, a memory may be this many halvings below a window
 # Places in [0, 1] and weights of the rule of Gauss with ten points, one half of each.
 _GAUSS = (
@@ -18,6 +16,19 @@ _GAUSS = (
     (0.8650633666889845, 0.1494513491505806),
     (0.9739065285171717, 0.06667134430868814),
 )
+
+
+def as_float(x) -> Array:
+    """Convert an argument to a floating array, keeping weak types.
+
+    Args:
+        x: Scalar or array-like argument of a function, not a stored parameter.
+
+    Returns:
+        An array with an inexact dtype. Integer and boolean inputs are promoted.
+    """
+    x = jnp.asarray(x)
+    return x if jnp.issubdtype(x.dtype, jnp.inexact) else x * 1.0
 
 
 def _panels() -> list[tuple[float, float]]:

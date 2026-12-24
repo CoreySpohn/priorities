@@ -5,20 +5,19 @@ from typing import ClassVar
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from hwoutils.leaves import optional
+from hwoutils.leaves import as_float_leaf, optional
 from jax import Array
 from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import logsumexp, ndtr, ndtri
 
 from priorities._distribution import (
     AbstractDistribution,
-    _constant,
-    _inexact_arg,
     _mask_fill,
     _uniform,
-    as_float,
+    at_one_precision,
     finish,
     is_valid,
+    own_dtype,
     quantile,
     unit_draws,
 )
@@ -78,8 +77,8 @@ class TruncatedDistribution(AbstractDistribution):
     """
 
     base_dist: AbstractDistribution
-    low: Array | None = eqx.field(default=None, converter=optional(as_float))
-    high: Array | None = eqx.field(default=None, converter=optional(as_float))
+    low: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
+    high: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
     event_dim: ClassVar[int] = 0
     has_icdf: ClassVar[bool] = True
 
@@ -108,6 +107,7 @@ class TruncatedDistribution(AbstractDistribution):
         Returns:
             Lower and upper endpoints, or NaN if the interval has no mass.
         """
+        self, _ = at_one_precision(self)
         low, high = self.base_dist.support()
         low = low if self.low is None else jnp.maximum(low, self.low)
         high = high if self.high is None else jnp.minimum(high, self.high)
@@ -124,10 +124,11 @@ class TruncatedDistribution(AbstractDistribution):
         Returns:
             Conditional log densities, with negative infinity outside the cuts.
         """
+        self, value = at_one_precision(self, value)
         low, high = self.support()
         out = self.base_dist.log_prob(value)
         mass = self._mass()[1]
-        out -= jnp.log(mass if isinstance(mass, Array) else _constant(out, mass))
+        out -= jnp.log(mass)
         return finish(self, out, value, (value >= low) & (value <= high), -jnp.inf)
 
     def sample(self, key, sample_shape=()):
@@ -142,6 +143,7 @@ class TruncatedDistribution(AbstractDistribution):
         Returns:
             Cumulative probabilities on the truncated support.
         """
+        self, value = at_one_precision(self, value)
         low, high = self.support()
         below, mass = self._mass()
         out = (self.base_dist.cdf(jnp.clip(value, low, high)) - below) / mass
@@ -158,6 +160,7 @@ class TruncatedDistribution(AbstractDistribution):
         Returns:
             Quantiles on the truncated support, with exact support endpoints.
         """
+        self, q = at_one_precision(self, q)
         below, mass = self._mass()
         base_unit = jnp.minimum(jnp.maximum(below + q * mass, 0.0), 1.0)
         return quantile(self, self.base_dist.icdf(base_unit), q)
@@ -180,8 +183,8 @@ class MultivariateNormal(AbstractDistribution):
         has_icdf: Supports an inverse map from the unit cube.
     """
 
-    loc: Array = eqx.field(converter=as_float)
-    scale_tril: Array = eqx.field(converter=as_float)
+    loc: Array = eqx.field(converter=as_float_leaf)
+    scale_tril: Array = eqx.field(converter=as_float_leaf)
     event_dim: ClassVar[int] = 1
     bounds: ClassVar[str] = "real"
     has_icdf: ClassVar[bool] = True
@@ -202,7 +205,7 @@ class MultivariateNormal(AbstractDistribution):
         """
         triangular = jnp.all(jnp.triu(self.scale_tril, 1) == 0, (-2, -1))
         valid = triangular & jnp.all(self._diagonal() > 0, -1)
-        dtype = jnp.result_type(self.loc, self.scale_tril)
+        dtype = own_dtype(self)
         high = jnp.where(valid[..., None], dtype.type(jnp.inf), dtype.type(jnp.nan))
         high = jnp.broadcast_to(high, jnp.broadcast_shapes(self.loc.shape, high.shape))
         return -high, high
@@ -232,6 +235,7 @@ class MultivariateNormal(AbstractDistribution):
         Returns:
             Batch log densities, with negative infinity for invalid parameters.
         """
+        self, value = at_one_precision(self, value)
         z = self._whiten(value)
         log_det = jnp.sum(jnp.log(self._diagonal()), -1)
         out = -0.5 * jnp.sum(z**2, -1) - log_det - z.shape[-1] * _LOG_SQRT_2PI
@@ -239,11 +243,13 @@ class MultivariateNormal(AbstractDistribution):
         return jnp.where(status == 0, out, status)
 
     def sample(self, key, sample_shape=()):
+        self, _ = at_one_precision(self)
         low, _ = self.support()
         noise = jax.random.normal(key, (*sample_shape, *low.shape), low.dtype)
         return self._mask(self._coloured(noise), noise)
 
     def cdf(self, value):
+        self, value = at_one_precision(self, value)
         return self._mask(ndtr(self._whiten(value)), value)
 
     def icdf(self, q):
@@ -255,7 +261,7 @@ class MultivariateNormal(AbstractDistribution):
         Returns:
             Coloured normal quantiles, with NaN for invalid coordinates.
         """
-        q = _inexact_arg(q, self.loc, self.scale_tril)
+        self, q = at_one_precision(self, q)
         inside = _mask_fill((q >= 0) & (q <= 1), q, jnp.nan)
         return self._mask(self._coloured(ndtri(inside)), q)
 
@@ -275,7 +281,7 @@ class Mixture(AbstractDistribution):
         has_icdf: False because the mixture has no inverse CDF.
     """
 
-    mixing_logits: Array = eqx.field(converter=as_float)
+    mixing_logits: Array = eqx.field(converter=as_float_leaf)
     component_distribution: AbstractDistribution
     has_icdf: ClassVar[bool] = False
 
@@ -322,6 +328,7 @@ class Mixture(AbstractDistribution):
         Returns:
             Log densities over the sample and batch axes.
         """
+        self, value = at_one_precision(self, value)
         parts = self.component_distribution.log_prob(self._per_component(value))
         terms = self._log_mix() + parts
         some = jnp.any(terms > -jnp.inf, -1) & is_valid(self)
@@ -340,6 +347,7 @@ class Mixture(AbstractDistribution):
         Returns:
             Mixture draws, with NaN where the mixture is invalid.
         """
+        self, _ = at_one_precision(self)
         key_index, key_draw = jax.random.split(key)
         draws = self.component_distribution.sample(key_draw, sample_shape)
         lead = draws.shape[: draws.ndim - 1 - self.event_dim]
@@ -361,6 +369,7 @@ class Mixture(AbstractDistribution):
         Raises:
             NotImplementedError: If the components have an event axis.
         """
+        self, value = at_one_precision(self, value)
         if self.event_dim:
             raise NotImplementedError("a Mixture over an event axis has no cdf")
         parts = self.component_distribution.cdf(self._per_component(value))

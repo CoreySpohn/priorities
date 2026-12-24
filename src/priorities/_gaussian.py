@@ -26,11 +26,11 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from hwoutils import linalg
+from hwoutils.leaves import as_float_leaf
 from jax import Array
 from jax.lax import stop_gradient
 from jax.scipy.linalg import solve_triangular
 
-from priorities._distribution import as_float
 from priorities._law import AbstractLaw
 from priorities._records import _LOG_SQRT_2PI
 
@@ -143,8 +143,8 @@ class Gaussian(AbstractLaw):
     """
 
     names: tuple[str, ...] = eqx.field(static=True, converter=tuple)
-    mean: Array = eqx.field(converter=as_float)
-    root: Array = eqx.field(converter=as_float)
+    mean: Array = eqx.field(converter=as_float_leaf)
+    root: Array = eqx.field(converter=as_float_leaf)
 
     def __check_init__(self):
         if self.root.ndim != 2:
@@ -285,10 +285,10 @@ class Factor(eqx.Module):
     """
 
     names: tuple[str, ...] = eqx.field(static=True, converter=tuple)
-    point: Array = eqx.field(converter=as_float)
-    rows: Array = eqx.field(converter=as_float)
-    rhs: Array = eqx.field(converter=as_float)
-    constant: Array = eqx.field(converter=as_float)
+    point: Array = eqx.field(converter=as_float_leaf)
+    rows: Array = eqx.field(converter=as_float_leaf)
+    rhs: Array = eqx.field(converter=as_float_leaf)
+    constant: Array = eqx.field(converter=as_float_leaf)
 
     def __check_init__(self):
         if self.rows.ndim != 2 or self.rhs.shape != self.rows.shape[:1]:

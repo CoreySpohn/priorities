@@ -222,9 +222,9 @@ The docstring of `check_scores` says what the test cannot see.
   the broadcast of the parameter shapes. A distribution is elementwise or has one
   event axis. The components of a `Mixture` are one distribution whose batch has a
   last axis of length `K`.
-- **Precision.** The output dtype is the promotion of the argument and the
-  parameters. A distribution built from Python numbers follows its argument.
-  Nothing is built at import:
+- **Precision.** A law stores strong arrays, a Python number at the active precision.
+  An answer has the dtype of the argument, so float32 values stay float32 under x64. A
+  draw has the narrowest dtype among the parameters. Nothing is built at import:
   enable x64 before constructing a distribution, not before importing the package.
 - **Off the support.** `log_prob` is exactly `-inf` outside the support,
   with a zero gradient, and NaN for a NaN value.
