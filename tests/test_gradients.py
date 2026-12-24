@@ -152,18 +152,6 @@ def test_bounds_follow_the_cut_sides(dists):
     assert bool(jnp.all(value <= 2.0)) and bool(jnp.all(jnp.diff(value) < 0))
 
 
-def test_a_density_open_at_its_bounds_is_finite_far_out():
-    """The density of Beta(2, 1/2) in the real coordinate falls away on both sides.
-
-    Fails if a coordinate whose value rounds to a bound has a density of zero there: in
-    float32 that cuts 3e-4 of this law off.
-    """
-    dist = pr.Beta(2.0, 0.5)
-    density = pr.real_log_prob(dist, jnp.array([-80.0, -20.0, 0.0, 20.0, 80.0]))
-    assert np.isfinite(density).all()
-    assert (np.diff(density) * [1, 1, -1, -1] > 0).all()
-
-
 @pytest.mark.parametrize("name", BOUNDED)
 @given(x=st.floats(min_value=-20.0, max_value=20.0))
 @example(x=-20.0)

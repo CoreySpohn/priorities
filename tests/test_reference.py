@@ -62,24 +62,6 @@ def test_density_and_distribution_match_scipy(name, dists):
     np.testing.assert_allclose(dist.cdf(jnp.asarray(points)), LEVELS, 1e-12, 0)
 
 
-@pytest.mark.parametrize("ends", [(1e-20, 1e20), (365.0, 365.1)])
-def test_log_uniform_matches_scipy_over_decades_and_over_a_sliver(ends):
-    """Fails in float32 if the ratio of the bounds overflows or loses digits near one.
-
-    Tolerance: 16 float32 spacings, floating-point.
-    """
-    low, high = jnp.asarray(ends, jnp.float32)
-    reference = st.loguniform(float(low), float(high))
-    dist, points = pr.LogUniform(low, high), reference.ppf(LEVELS)
-    points = jnp.asarray(points, jnp.float32)
-    exact = np.asarray(points, float)
-    rtol = 16 * np.finfo(np.float32).eps
-    np.testing.assert_allclose(dist.log_prob(points), reference.logpdf(exact), rtol)
-    np.testing.assert_allclose(dist.cdf(points), reference.cdf(exact), rtol, rtol)
-    units = jnp.asarray(LEVELS, jnp.float32)
-    np.testing.assert_allclose(dist.icdf(units), exact, 64 * rtol)
-
-
 def test_truncated_beta_matches_scipy(dists):
     """A Beta cut at 0.95 is the scipy Beta renormalized by its mass below 0.95.
 

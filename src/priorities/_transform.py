@@ -44,7 +44,9 @@ def from_real(dist: AbstractDistribution, x: Array) -> tuple[Array, Array]:
     """Map unconstrained coordinates to a value in the support of ``dist``.
 
     This inverts ``to_real``: identity, ``low + exp(x)``, ``high - exp(x)`` or
-    ``low + (high - low) * sigmoid(x)``, which stays between the bounds.
+    ``low + (high - low) * sigmoid(x)``. A value next to a bound can round to it, for
+    bounds of 0 and 1 from ``x`` of 17 on in float32. A law that leaves its bounds out,
+    such as ``Beta``, then has a log density of ``-inf``.
 
     Args:
         dist: The distribution whose support is the target.
@@ -65,9 +67,7 @@ def from_real(dist: AbstractDistribution, x: Array) -> tuple[Array, Array]:
         value, log_volume = high - jnp.exp(x), x
     else:
         width = high - low
-        # Rounded to a bound, the value would leave a law whose support is open.
-        end = jnp.maximum(jnp.nextafter(low, high), low + jnp.finfo(low.dtype).tiny)
-        value = jnp.clip(low + width * jax.nn.sigmoid(x), end, jnp.nextafter(high, low))
+        value = low + width * jax.nn.sigmoid(x)
         log_volume = jnp.log(width) + jax.nn.log_sigmoid(x) + jax.nn.log_sigmoid(-x)
     log_volume = jnp.broadcast_to(log_volume, value.shape)
     return value, log_volume.sum(-1) if dist.event_dim else log_volume

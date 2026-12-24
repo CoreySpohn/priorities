@@ -85,11 +85,8 @@ class LogUniform(AbstractDistribution):
         valid = (self.low > 0) & (self.low < self.high) & jnp.isfinite(self.high)
         return bounded(self, valid, self.low, self.high)
 
-    def _log_over_low(self, value):
-        """Log of ``value / low``: exact near one, and the ratio can overflow."""
-        root = jnp.sqrt(self.low)
-        part = (value - self.low) / (root * (jnp.sqrt(value) + root))
-        return 2 * jnp.log1p(part)  # the root of the ratio, less one
+    def _log_ratio(self):
+        return jnp.log(self.high / self.low)
 
     def log_prob(self, value):
         """Return the log density, using a safe log argument off support.
@@ -103,7 +100,7 @@ class LogUniform(AbstractDistribution):
         self, value = at_one_precision(self, value)
         inside = (value >= self.low) & (value <= self.high)
         safe = _mask_fill(inside, value, 1.0)
-        out = -jnp.log(safe) - jnp.log(self._log_over_low(self.high))
+        out = -jnp.log(safe) - jnp.log(self._log_ratio())
         return finish(self, out, value, inside, -jnp.inf)
 
     def sample(self, key, sample_shape=()):
@@ -112,14 +109,11 @@ class LogUniform(AbstractDistribution):
     def cdf(self, value):
         self, value = at_one_precision(self, value)
         clipped = jnp.clip(value, self.low, self.high)
-        out = self._log_over_low(clipped) / self._log_over_low(self.high)
-        return finish(self, out, value)
+        return finish(self, jnp.log(clipped / self.low) / self._log_ratio(), value)
 
     def icdf(self, q):
         self, q = at_one_precision(self, q)
-        # The square of the root can overflow.
-        root = jnp.exp(0.5 * q * self._log_over_low(self.high))
-        return quantile(self, self.low * root * root, q)
+        return quantile(self, self.low * jnp.exp(q * self._log_ratio()), q)
 
 
 class Normal(AbstractDistribution):
@@ -334,8 +328,9 @@ class Beta(AbstractDistribution):
     has_icdf: ClassVar[bool] = True
 
     def support(self):
-        valid = (self.concentration1 > 0) & (self.concentration0 > 0)
-        return bounded(self, valid, 0.0, 1.0)
+        return bounded(
+            self, (self.concentration1 > 0) & (self.concentration0 > 0), 0.0, 1.0
+        )
 
     def log_prob(self, value):
         self, value = at_one_precision(self, value)
@@ -357,8 +352,10 @@ class Beta(AbstractDistribution):
         self, _ = at_one_precision(self)
         sample_shape, dtype = draw_spec(self, sample_shape)
         # The gamma rejection sampler behind the draw needs positive shapes.
-        a = _mask_fill(self.concentration1 > 0, self.concentration1, 1.0)
-        b = _mask_fill(self.concentration0 > 0, self.concentration0, 1.0)
+        a, b = (
+            _mask_fill(shape_ > 0, shape_, 1.0)
+            for shape_ in (self.concentration1, self.concentration0)
+        )
         return finish(self, jax.random.beta(key, a, b, sample_shape, dtype))
 
     def cdf(self, value):
@@ -377,5 +374,6 @@ class Beta(AbstractDistribution):
 
     def icdf(self, q):
         self, q = at_one_precision(self, q)
-        out = _beta_quantile(self.concentration1, self.concentration0, q)
-        return quantile(self, out, q)
+        return quantile(
+            self, _beta_quantile(self.concentration1, self.concentration0, q), q
+        )
