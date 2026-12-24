@@ -55,7 +55,8 @@ def icdf_round_trip(dist: AbstractDistribution, dtype=None, ulps: float = 4.0) -
     """Return the scaled error of ``cdf(icdf(u))`` over both tails.
 
     The grid is logarithmic in ``u`` from 1e-30 to 0.5 and in ``1 - u`` from
-    0.5 down to the resolution of the dtype. The error is divided by
+    0.5 down to 1e4 epsilon, below which ``u`` itself has too few digits. The error is
+    divided by
     ``min(u, 1 - u)`` after removing what the inputs cannot resolve:
     ``ulps`` units in the last place of ``u`` and of the value (the latter
     mapped through the density). An absolute tolerance cannot see a lost tail;
@@ -85,7 +86,8 @@ def _check_support(dist, low, high):
     finfo = jnp.finfo(jnp.result_type(low, high))
     # One spacing beyond each bound, kept a normal float: subnormals can flush.
     step = jnp.maximum(finfo.eps * jnp.abs(jnp.stack([low, high])), finfo.tiny)
-    outside = jnp.stack([low - 1.0, low - step[0], high + step[1], high + 1.0])
+    far = 1.0 + step  # beyond a bound so large that one is less than its spacing
+    outside = jnp.stack([low - far[0], low - step[0], high + step[1], high + far[1]])
     outside = outside[jnp.isfinite(outside)]
     assert bool(jnp.all(dist.log_prob(outside) == -jnp.inf)), "density off support"
     assert bool(jnp.all(grad(outside) == 0.0)), "gradient off support"
