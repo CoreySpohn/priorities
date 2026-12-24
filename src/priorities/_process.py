@@ -1,5 +1,7 @@
 """Modes that drift by themselves: their values, window averages and histories."""
 
+from contextlib import nullcontext
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -227,9 +229,11 @@ class Process(eqx.Module):
         mode forgets with the one memory ``1 / (2 * pi * knee_hz)``, and with -4 it
         also settles in that time. Any slope between is a sum of such pieces with
         positive shares, an integral over their times that a rule of Gauss and Jacobi
-        takes. With eight pieces the variance of a mean over 0.1 memories or more is
-        right to 6e-5, and to 3e-6 over one memory or more. The correlation errs by
-        2e-3 at most for a slope of -5/3 and by 2e-6 for -11/3.
+        takes. With eight pieces and a slope of -5/3 or steeper, the variance of a mean
+        is right to 6e-5 over 0.1 memories, and to 6e-7 over one or more. The
+        correlation errs by at most 2e-3 for a slope of -5/3 and 2e-6 for -11/3. Flatter
+        spectra have more power at high frequencies and need more pieces: with a slope
+        of -1.3 eight of them are right to 9e-4 and 2e-2.
 
         Args:
             names: The modes.
@@ -456,35 +460,59 @@ class Process(eqx.Module):
 
     def _settled_root(self):
         """Return a root of the covariance of the pieces and the leads at an instant."""
+        if self.stir is not None:
+            rate = 1 / self.tau_s
+            # A memory that ends has lost what came before 750 of them, to the last
+            # digit. Pieces that never forget get no noise, and are what they are.
+            slowest = jnp.min(jnp.where(rate > 0, rate, jnp.inf), initial=1e300)
+            still = self._noise() * ((rate[:, None] == 0) & (rate == 0))
+            order = 1 if self.settle_s is None else 2
+            past = self._gathered(750 / slowest) + jnp.tile(still, (order, order))
+            return (
+                self._lead(_root_of(past[0])[None])[0]
+                * jnp.tile(self._size, order)[:, None]
+            )
         size = self._size
         if self.settle_s is not None:
             # At one instant a piece and the lead of its own drive are independent.
-            lead = size * safe_sqrt(self.settle_s / self.tau_s)
-            size = jnp.concatenate((size, lead))
-        if self.stir is None:
-            return jnp.diag(size)
-        related = self._related()[0]
-        if self.settle_s is not None:
-            cross, leads = self._related_leads()
-            related = jnp.block([[related, cross], [cross.T, leads]])
-        return size[:, None] * _root_of(related)
+            size = jnp.concatenate((size, size * safe_sqrt(self.settle_s / self.tau_s)))
+        return jnp.diag(size)
 
-    def _related_leads(self):
-        """Return how alike the pieces are with the leads now, and the leads.
+    def _gathered(self, time_s):
+        """Return the covariance that the noise of some time leaves behind it.
 
-        They are integrals over the noise of the past, as in :meth:`_related`, in units
-        of the width of each piece and each lead.
+        It is that of the pieces, of unit size, and of their drives, one table for each
+        block. A push fades in the drive with the rate of the memory, and the piece
+        holds the chain of that rate and the one of settling. The product of two chains
+        is a sum of chains of the summed rates, so no term is negative.
         """
-        rate, fast = 1 / self.tau_s, 1 / self.settle_s
-        root, size, still = jnp.sqrt(fast), jnp.sqrt(1 + rate / fast), rate == 0
-        noise = 2 * self._noise() * size[:, None] * size / (fast[:, None] + fast)
-        across, differ = 1 / (rate[:, None] + fast), fast * rate
-        below = 1 / jnp.where(still[:, None] & still, 1.0, rate[:, None] + rate)
-        cross = (safe_sqrt(rate) * fast)[:, None] * root * below
-        cross = cross * (differ[:, None] - differ) * across * across.T
-        leads = rate[:, None] * rate * below * (across + across.T)
-        leads = leads + 1 - rate * across.T - rate[:, None] * across
-        return noise * cross, noise * root[:, None] * root * leads
+        slow = 1 / self.tau_s
+        early = slow if self.stir is None else slow[:, None]
+        alike = 1.0 if self.stir is None else self._noise()
+        push = 2 * safe_sqrt(early * slow) * alike * time_s
+        both = (early + slow) * time_s
+        if self.settle_s is None:
+            drives = push * fade(both)
+            return drives[:, None, None] if self.stir is None else drives[None]
+        fast = 1 / self.settle_s
+        first = fast if self.stir is None else fast[:, None]
+        push = push * jnp.sqrt((1 + early / first) * (1 + slow / fast))
+        one, other = (first + slow) * time_s, (early + fast) * time_s
+        last = (first + fast) * time_s
+        pieces = fade(both, one, last) + fade(both, other, last)
+        pieces = push * first * fast * time_s**2 * pieces
+        cross = push * first * time_s * fade(both, one)
+        drives = push * fade(both)
+        if self.stir is None:
+            return _table([[pieces, cross], [cross, drives]])
+        return jnp.block([[pieces, cross], [cross.T, drives]])[None]
+
+    def _lead(self, rows):
+        """Turn rows ``(blocks, s, ...)`` of pieces and drives into pieces and leads."""
+        if self.settle_s is None:
+            return rows
+        pieces, drives = jnp.split(rows, 2, axis=1)
+        return jnp.concatenate((pieces, drives - pieces), axis=1)
 
     def _cells(self, duration_s):
         """Return what a time does to the pieces, one table for each block of them.
@@ -739,19 +767,21 @@ class Process(eqx.Module):
         Returns:
             The modes at these times, shape ``(T, M)``.
         """
-        times = as_float(times_s)
-        if times.ndim != 1 or not times.size:
-            raise ValueError(f"times_s has to be one row of times, got {times.shape}")
-        if is_concrete(times):
-            # Equal gaps share one step. A table has thousands of times and few gaps.
-            with jax.ensure_compile_time_eval():
-                gaps = jnp.diff(times)
-                if jnp.any(gaps < 0):
-                    raise ValueError("times_s has to be ascending")
-                gaps, which = jnp.unique(gaps, return_inverse=True)
-        else:
+        known = is_concrete(times_s)
+        with jax.ensure_compile_time_eval() if known else nullcontext():
+            times = as_float(times_s)
+            if times.ndim != 1 or not times.size:
+                raise ValueError(
+                    f"times_s has to be one row of times, got {times.shape}"
+                )
             gaps, which = jnp.diff(times), jnp.arange(times.size - 1)
-            gaps = eqx.error_if(gaps, gaps < 0, "times_s has to be ascending")
+            if known:
+                if not jnp.all(gaps >= 0):
+                    raise ValueError("times_s has to be ascending")
+                # Equal gaps share one step. A table has many times and few gaps.
+                gaps, which = jnp.unique(gaps, return_inverse=True)
+            else:
+                gaps = eqx.error_if(gaps, ~(gaps >= 0), "times_s has to be ascending")
         return _sample(self, key, gaps, which)
 
     def path(self, key: Array) -> "Path":
@@ -766,11 +796,14 @@ class Process(eqx.Module):
 @eqx.filter_jit
 def _sample(process: Process, key, gaps_s, which) -> Array:
     """Draw the modes at the start and after each of some gaps, by their places."""
+    count = process._in_block
 
     def step(gap_s):
-        flow, _, noise, _ = process._cells(gap_s)
-        size = flow.shape[-1]
-        return flow, noise[:, :size, :size]
+        flow = process._cells(gap_s)[0]
+        root = process._lead(jax.vmap(_root_of)(process._gathered(gap_s)))
+        size = process._size.reshape(len(flow), count)
+        size = jnp.tile(size, (1, flow.shape[-1] // count))
+        return flow, size[..., None] * root
 
     first, rest = random.split(key)
     flows, noises = jax.lax.map(step, gaps_s)
@@ -789,7 +822,7 @@ def _sample(process: Process, key, gaps_s, which) -> Array:
     if len(which):
         _, after = jax.lax.scan(advance, start, (which, normals))
         states = jnp.concatenate((states, after))
-    pieces = states[:, :, : process._in_block]
+    pieces = states[:, :, :count]
     return process._mixed(pieces.reshape(len(states), process.tau_s.size))
 
 
