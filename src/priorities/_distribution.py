@@ -223,19 +223,21 @@ def finish(
     return _mask_fill(~nan, out, jnp.nan) + sum(jnp.zeros_like(x) for x in inputs)
 
 
-def unit_draws(dist: AbstractDistribution, key: Array, shape: tuple[int, ...]) -> Array:
-    """Draw uniforms on the open unit interval for a quantile-based sample.
+def sample_by_quantile(
+    self: AbstractDistribution, key: Array, sample_shape: tuple[int, ...] = ()
+) -> Array:
+    """Draw samples as quantiles of uniforms on the open unit interval.
 
     Args:
-        dist: Distribution supplying the batch shape and precision.
+        self: The distribution. A class takes this function as its ``sample``.
         key: PRNG key.
-        shape: Sample shape preceding the batch.
+        sample_shape: Sample shape preceding the batch.
 
     Returns:
-        Uniform samples in the distribution's dtype.
+        Samples in the distribution's dtype.
     """
-    shape, dtype = draw_spec(dist, shape)
-    return _uniform(key, shape, dtype, jnp.finfo(dtype).tiny)
+    shape, dtype = draw_spec(self, sample_shape)
+    return self.icdf(_uniform(key, shape, dtype, jnp.finfo(dtype).tiny))
 
 
 def quantile(dist: AbstractDistribution, out, unit) -> Array:

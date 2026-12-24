@@ -37,6 +37,7 @@ from priorities._roots import (
     couple,
     couple_transposed,
     in_batches,
+    in_rows,
     pixel_root,
     volume_error,
 )
@@ -533,7 +534,7 @@ def _score(laws, data, words) -> "Scored":
     factor = Factor(
         [belief.names[i] for i in read],
         jnp.zeros(len(read), laws[0].mean.dtype),
-        _in_rows(rows),
+        in_rows(rows),
         jnp.concatenate(misses),
         reduce(add, [root.constant for root in pixels]),
     )
@@ -627,14 +628,8 @@ def _check(laws, solve, used, miss):
     return -0.5 * reduce(add, map(jnp.vdot, solved, rest)), left + error
 
 
-def _in_rows(stacks):
-    """Return stacks ``(E, ny, nx, n)`` as one matrix, a row per pixel."""
-    flat = [x.reshape(math.prod(x.shape[:3]), x.shape[3]) for x in stacks]
-    return jnp.concatenate(flat)
-
-
 def _in_stacks(rows, shapes):
-    """Undo ``_in_rows`` for these ``(E, ny, nx)``, and return the rows left over."""
+    """Undo ``in_rows`` for these ``(E, ny, nx)``, and return the rows left over."""
     *parts, rest = jnp.split(rows, list(accumulate(map(math.prod, shapes))))
     pairs = zip(parts, shapes, strict=True)
     return tuple(x.reshape(*shape, rows.shape[-1]) for x, shape in pairs), rest
@@ -688,9 +683,9 @@ class _Solve(eqx.Module):
 
         # Pixels that are coupled need many passes over every image.
         def apply(rows):
-            return _in_rows(self._apply(_in_stacks(rows, shapes)[0]))
+            return in_rows(self._apply(_in_stacks(rows, shapes)[0]))
 
-        rows = _in_rows(images)
+        rows = in_rows(images)
         return _in_stacks(in_batches(apply, rows, len(rows)), shapes)[0]
 
 
