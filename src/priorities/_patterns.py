@@ -245,7 +245,8 @@ class Patterns(eqx.Module):
     def unfold(self, values: Array) -> Array:
         """Return the patterns ``(n, M, ny, nx)`` of unknowns ``(unknowns, n)``."""
         frame = self.size.shape[1:]
-        values = jnp.moveaxis(values.reshape(self._count, *frame, -1), -1, 0)
+        values = values.reshape(self._count, *frame, values.shape[-1])
+        values = jnp.moveaxis(values, -1, 0)
         if self.grain is None:
             return values
         return self.grain.on(frame).spread(values)
@@ -268,7 +269,7 @@ class Patterns(eqx.Module):
             values = jnp.einsum("em,neyx->nmyx", self.loads, light)
         if self.grain is not None:
             values = self.grain.on(self.size.shape[1:]).collect(values)
-        return values.reshape(len(values), -1).T
+        return values.reshape(len(values), self.unknowns).T
 
     def information(self, weights: Array, taken: Array, batch: int) -> Array:
         """Return one plus what data say about the unknowns, as a matrix.

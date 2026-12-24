@@ -5,6 +5,8 @@ of unknown size it takes an orthonormal basis of all images that they cannot mak
 scores the data in that basis.
 """
 
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -203,6 +205,22 @@ def test_another_mean_is_scored_with_the_same_factorization():
     anew = other.given(case["data"], case["status"])
     np.testing.assert_allclose(again.log_prob, anew.log_prob, rtol=1e-11)
     np.testing.assert_allclose(again.belief.mean, anew.belief.mean, rtol=1e-11)
+
+
+def test_a_law_may_have_no_shared_value():
+    """A value that does nothing is none. Fails if no columns have no shape."""
+    terms = "loads grain free offsets"
+    case = make(terms)
+    case["response"] = np.zeros_like(case["response"])
+    law = build(case, terms)
+    none = Gaussian((), jnp.zeros(0), jnp.zeros((0, 0)))
+    alone = replace(
+        law, response=law.response[..., :0], belief=none, reads=((),) * EXPOSURES
+    )
+    first, second = (
+        one.given(case["data"], case["status"]).log_prob for one in (law, alone)
+    )
+    np.testing.assert_allclose(second, first, rtol=CLOSE)
 
 
 def test_draws_have_the_covariance_of_the_law():
