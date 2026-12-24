@@ -286,6 +286,18 @@ def test_a_table_of_times():
         law.sample(key, [0.0, 2.0, 1.0])
 
 
+def test_a_process_without_modes():
+    """Fails if a telescope that holds still needs a case of its own."""
+    for settle_s in (None, jnp.zeros(0)):
+        none = Process((), jnp.zeros(0), jnp.zeros(0), settle_s)
+        ahead = none.advance(none.stationary(), 1.0, 2.0, "w")
+        assert ahead.names == () and none.coast(ahead.mean, 3.0)[0].shape == (0,)
+        assert none.path(jax.random.key(0)).window(0.0, 5.0).shape == (0,)
+        assert none.sample(jax.random.key(0), [0.0, 5.0]).shape == (2, 0)
+        assert none.covariance([0.0, 5.0]).shape == (2, 0, 2, 0)
+        assert none.correlation(jnp.zeros((3, 2))).shape == (0, 3, 2)
+
+
 def test_mixed_modes_move_with_their_pieces():
     """Fails if a mode loses its pieces through a kick, a coast or data on the mode."""
     law = make("pieces that settle")

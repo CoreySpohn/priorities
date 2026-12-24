@@ -409,7 +409,7 @@ class Process(eqx.Module):
         alike = jnp.einsum(
             "jkl,mk,ml,jla->ma", self._related(), rows, rows, chains, optimize="optimal"
         )
-        return alike.reshape(-1, *lag.shape)
+        return alike.reshape(len(self.names), *lag.shape)
 
     def _rates(self):
         """The rates of each piece: that of its memory, then that of its settling."""
@@ -536,7 +536,7 @@ class Process(eqx.Module):
         if self.stir is not None:
             flow, mean, carry = (_diagonals(x)[None] for x in (flow, mean, carry))
             scale = scale.transpose(1, 0, 2).reshape(1, -1, 1)
-        states, count = carry.shape[-1], self.tau_s.size // len(root)
+        states, count = carry.shape[-1], self._in_block
         take = jnp.concatenate([row * count + jnp.arange(count) for row in rows])
         early = carry @ root[:, :states] + root.at[:, :states].set(0.0)
         return flow, mean, scale * root[:, take], jnp.concatenate((early, root), -1)
@@ -558,6 +558,11 @@ class Process(eqx.Module):
             columns = (columns[:, None] * noises).reshape(1, -1, size * len(rows))
         r = jnp.linalg.qr(columns, mode="r")
         return jnp.swapaxes(r * _positive(r)[..., None], -1, -2)
+
+    @property
+    def _in_block(self) -> int:
+        """Number of pieces that move together."""
+        return 1 if self.stir is None else self.tau_s.size
 
     def _together(self, blocks):
         """Lay a table of blocks out for all states together."""
@@ -784,8 +789,8 @@ def _sample(process: Process, key, gaps_s, which) -> Array:
     if len(which):
         _, after = jax.lax.scan(advance, start, (which, normals))
         states = jnp.concatenate((states, after))
-    pieces = process.tau_s.size // blocks
-    return process._mixed(states[:, :, :pieces].reshape(len(states), -1))
+    pieces = states[:, :, : process._in_block]
+    return process._mixed(pieces.reshape(len(states), process.tau_s.size))
 
 
 _RADIUS_S = 2.0**32
@@ -827,7 +832,7 @@ class Path(eqx.Module):
         widths_s = 2 * _RADIUS_S * 0.5 ** jnp.arange(_DEPTH + 1)
         flow, mean, noise, halves = jax.vmap(self.process._cells)(widths_s)
         blocks, order, numbers = noise.shape[1], flow.shape[-1], noise.shape[-1]
-        size = self.process.tau_s.size // blocks  # pieces in a block
+        size = self.process._in_block
         levels = (widths_s[1:], flow[1:], mean[1:], noise[1:], _rotation(halves[1:]))
         root_key, tree_key = random.split(self.key)
         normals = random.normal(root_key, (blocks, order + numbers))
