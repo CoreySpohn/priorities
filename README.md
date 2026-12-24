@@ -154,6 +154,68 @@ their docstrings name.
 These types hold one belief or one likelihood, without a batch: map them with
 `jax.vmap`. They are meant for 64-bit arrays.
 
+## Values that drift
+
+A `Process` is a set of modes that wander by themselves and forget, such as the
+wavefront of a telescope. State it once, and ask it for draws, for the covariance of
+values and of means over windows of time, or to carry a belief from one exposure to the
+next. All answers are exact, at any step and for windows of any length.
+
+```python
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
+import jax.numpy as jnp
+import priorities as pr
+
+# One mode with one memory of an hour, and one that also settles in ten minutes.
+law = pr.Process(("tip", "focus"), [0.3, 0.5], [3600.0, 3600.0], [60.0, 600.0])
+
+# How the means over two exposures vary together: (exposure, mode, exposure, mode).
+start_s, stop_s = jnp.array([0.0, 1000.0]), jnp.array([900.0, 1900.0])
+means = law.covariance(start_s, stop_s)
+assert means.shape == (2, 2, 2, 2)
+assert means[0, 0, 0, 0] < 0.3**2  # a mean over a window varies less than a value
+
+# Draws at some times, and one history that can be read anywhere, over windows too.
+table = law.sample(jax.random.key(0), jnp.arange(0.0, 7200.0, 60.0))
+assert table.shape == (120, 2)
+history = law.path(jax.random.key(1))
+assert history.window(0.0, 900.0).shape == (2,)
+```
+
+Three more statements cover other drifts:
+
+- **A power spectrum with a knee**, `(1 + (f / knee_hz)**2)**(slope / 2)` for any slope
+  from -4 to -1: `pr.Process.from_knee(names, sigma, knee_hz, slope)`.
+- **Modes that are pushed together** and forget at their own pace:
+  `pr.Process.from_covariance(names, covariance, tau_s)`. Two of them with different
+  memories are less alike than what pushes them, and `covariance([0.0])` says how much.
+- **A mode of several pieces**, or modes that share a piece: `mix`, a row for each mode
+  and a column for each piece.
+
+```python
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
+import jax.numpy as jnp
+import priorities as pr
+
+turbulence = pr.Process.from_knee(("tip",), 0.3, 1e-3, slope=-11 / 3)
+pushed = pr.Process.from_covariance(
+    ("tip", "tilt"), jnp.array([[4.0, 1.5], [1.5, 1.0]]), jnp.array([600.0, 7200.0])
+)
+now = pushed.covariance([0.0])[0, :, 0]
+assert now[0, 0] == 4.0 and now[0, 1] < 1.5
+two_paces = pr.Process(("focus",), [0.5], [600.0, 36000.0], mix=[[1.0, 2.0]])
+assert two_paces.states == ("focus", "piece:0", "piece:1")
+```
+
+Light is quadratic in a field. `product_correlation` averages the product of two such
+correlations over windows, which is what the light of a drift needs.
+
 ## Exposures that share unknowns
 
 `SetLaw` is the law of a stack of exposures on one pixel grid. A calibration that two
@@ -268,7 +330,8 @@ code; pin the absolute scale of `log_prob` against one separately.
 ## Scope
 
 The package stays small on purpose. It holds distributions with the three functions
-above, Gaussian beliefs and likelihoods, and the law of a set of exposures. Samplers, inference, parameter trees, bijector objects and
+above, Gaussian beliefs and likelihoods, values that drift, and the law of a set of
+exposures. Samplers, inference, parameter trees, bijector objects and
 domain-specific priors belong to the packages that use it. A test holds the
 distributions to a line budget and the package to `jax`, `equinox` and `hwoutils` as the
 only runtime dependencies.
