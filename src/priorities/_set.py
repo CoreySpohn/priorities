@@ -238,7 +238,7 @@ class GridNoise(eqx.Module):
         """Say where the variances are finite and impossible, or leave no noise."""
         negative = self.before < 0
         if self.kernel is not None:
-            negative = self._read(negative * 1.0, jnp.ones_like(self.kernel)) > 0
+            negative = self._read(negative * 1.0, (self.kernel != 0) * 1.0) > 0
         variance = self._independent
         impossible = negative | (self.after < 0) | (variance <= 0)
         return impossible & jnp.isfinite(variance)
@@ -360,11 +360,20 @@ class SetLaw(AbstractLaw):
         """
         noise, image = self.noise, self.image
         if noise.kernel is not None:
-            any_share = jnp.ones_like(noise.kernel)
             grid = noise.before.shape[1:]
-            fed = couple_transposed(used[..., None] * 1.0, any_share, grid)[..., 0] > 0
-            image = None if image is None else jnp.where(fed, image, 0.0)
-            clean = jnp.where(fed, noise.before, 0.0), jnp.where(used, noise.after, 0.0)
+
+            def fed(taps):
+                reach = couple_transposed(used[..., None] * 1.0, taps * 1.0, grid)
+                return reach[..., 0] > 0
+
+            # A finite value behind a share of zero stays, for the slope in that share.
+            near, read = fed(jnp.ones_like(noise.kernel)), fed(noise.kernel != 0)
+
+            def keep(charge):
+                return jnp.where(read | (near & jnp.isfinite(charge)), charge, 0.0)
+
+            image = None if image is None else keep(image)
+            clean = keep(noise.before), jnp.where(used, noise.after, 0.0)
             noise = eqx.tree_at(lambda noise: (noise.before, noise.after), noise, clean)
         if noise.offsets is not None and noise.offsets.weights is not None:
             weights = jnp.where(used[:, None], noise.offsets.weights, 0.0)
@@ -466,10 +475,7 @@ class SetLaw(AbstractLaw):
         Returns:
             The log density, its status, the belief after the data, and ``solve``.
         """
-        shape = self.mean.shape
-        if jnp.shape(data) != shape:
-            raise ValueError(f"data have shape {jnp.shape(data)}, and the law {shape}")
-        words = jnp.broadcast_to(as_status(status), shape)
+        words = jnp.broadcast_to(as_status(status), self.mean.shape)
         return _score((self,), (data,), (words,))
 
     def _whiten(self, data, words, read):
@@ -497,6 +503,9 @@ class SetLaw(AbstractLaw):
 
     def _words(self, data, words):
         """Return the pixels used, the reasons and whether data are broken."""
+        shape = self.mean.shape
+        if jnp.shape(data) != shape:
+            raise ValueError(f"data have shape {jnp.shape(data)}, and the law {shape}")
         recorded = ~is_unknown(words)
         good = recorded & self._predicted
         invalid = good & self.noise._is_invalid()
@@ -536,7 +545,9 @@ def _score(laws, data, words) -> "Scored":
         miss = [d - law.center for law, d in zip(laws, data, strict=True)]
         change, error = jax.lax.stop_gradient(_check(laws, solve, used, miss))
         log_prob = log_prob + change
-        inaccurate = jnp.where(error > _MAX_ERROR, INACCURATE, 0)
+        # An error that is no number says no more than one that is too large.
+        lost = jnp.isnan(error) & jnp.isfinite(log_prob)
+        inaccurate = jnp.where(lost | (error > _MAX_ERROR), INACCURATE, 0)
 
     reason = reduce(jnp.bitwise_or, reasons) | inaccurate
     broken = reduce(jnp.logical_or, broken) | ~jnp.isfinite(log_prob)

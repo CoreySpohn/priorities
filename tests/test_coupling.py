@@ -23,6 +23,7 @@ from priorities import (
     GroupedLaw,
     ReadOffsets,
     SetLaw,
+    _set,
 )
 from priorities.testing import check_scores
 
@@ -356,6 +357,21 @@ def test_an_unknown_charge_must_not_reach_a_recorded_pixel():
     assert np.isnan(got) and word & NONFINITE
     got, word, *_ = run(-0.1, lone)
     assert got == -np.inf and word == INVALID_VARIANCE
+    # The kernel gives the pixel one row and one column further on a share of zero.
+    corner = around.copy()
+    corner[0, 1, 3] = 0
+    wanted, *_ = run(1.0, corner)
+    for charge in (np.nan, -0.1):
+        got, word, *_ = run(charge, corner)
+        assert got == wanted and word == 0
+
+
+def test_an_error_that_is_no_number_refuses_the_score(monkeypatch):
+    """Fails if a density passes whose stated error is NaN."""
+    case = make((2, 6, 6))
+    monkeypatch.setattr(_set, "_check", lambda *_: (jnp.zeros(()), jnp.array(np.nan)))
+    scored = build(case, "kernel").given(case["data"], case["status"])
+    assert scored.log_prob == -np.inf and scored.status & INACCURATE
 
 
 def test_draws_have_the_covariance_that_is_scored():

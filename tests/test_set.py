@@ -574,6 +574,8 @@ def test_shapes_are_checked():
         SetLaw(*parts, ((1, 0), (1, 0), (-0.5, 0)))
     with pytest.raises(ValueError, match="data have shape"):
         law.given(case["data"][0], 0)
+    with pytest.raises(ValueError, match="data have shape"):
+        law.given(case["data"], 0).rescore(law, case["data"][0], 0)
     with pytest.raises(ValueError, match="expected images"):
         law.given(case["data"], 0).solve(jnp.asarray(case["data"]))
 
