@@ -78,19 +78,21 @@ def _fade_between(rates):
 def _fade(rates):
     highest, count = rates[-1], len(rates)
     small = highest < 1.0
-    # The sums of all products of k rates, for the first rate, the first two and so on.
+    # A power series in the sums of all products of k rates: these for the first rate,
+    # the first two and so on.
+    series = [(-1) ** k / math.factorial(k + count) for k in range(21)]
     near = [jnp.where(small, rate, 0.0) for rate in rates]
-    sums, total = [1.0] * count, 1.0 / math.factorial(count)
-    for k in range(1, 21):
+    safe = jnp.where(small, 1.0, highest)
+    if count == 1:
+        total, rest = jnp.polyval(jnp.asarray(series[::-1]), near[0]), -jnp.expm1(-safe)
+        return jnp.where(small, total, rest / safe)
+    sums, total = [1.0] * count, series[0]
+    for size in series[1:]:
         before = 0.0
         for i, rate in enumerate(near):
             before = sums[i] = before + rate * sums[i]
-        total = total + (-1) ** k / math.factorial(k + count) * before
-    safe = jnp.where(small, 1.0, highest)
-    if count == 1:
-        rest = -jnp.expm1(-safe)
-    else:
-        rest = _fade(rates[:-1]) - _fade_between(rates)
+        total = total + size * before
+    rest = _fade(rates[:-1]) - _fade_between(rates)
     return jnp.where(small, total, rest / safe)
 
 
@@ -122,6 +124,12 @@ def _follow(row, chains):
     return [
         sum(row[i] * chains[j - i][i] for i in range(j + 1)) for j in range(len(row))
     ]
+
+
+def lag_chains(rates, lag_s):
+    """Return what a kick leaves after some times ``(L,)``, as :func:`window_chains`."""
+    chains = _chains(fade_between, jnp.asarray(rates)[..., None], lag_s)
+    return [one[0] for one in chains]
 
 
 def window_chains(rates, start_s, stop_s):
