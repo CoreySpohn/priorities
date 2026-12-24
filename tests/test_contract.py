@@ -255,6 +255,18 @@ def test_icdf_endpoints_and_range(unit_dist):
     assert bool(jnp.all(jnp.isnan(got[2:])))
 
 
+def test_an_infinite_quantile_reaches_only_what_depends_on_it():
+    """Fails if a coefficient of zero times an infinite quantile gives NaN."""
+    dist = pr.MultivariateNormal(jnp.zeros(3), jnp.array(CHOLESKY).at[2, 1].set(0.0))
+    got = dist.icdf(jnp.array([0.5, 0.0, 0.5]))
+    np.testing.assert_array_equal(got, [0.0, -np.inf, 0.0])
+
+
+def test_the_law_of_a_wide_interval_passes_the_checks():
+    """Fails if a probe one beyond a bound of 1e17 rounds to the bound itself."""
+    check_distribution(pr.Uniform(-1e17, 1e17), jax.random.key(0), n_draws=1000)
+
+
 # One parameter of each record, moved outside its domain.
 INVALID = {
     "uniform": (lambda m: m.high, -2.0),
