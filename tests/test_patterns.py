@@ -257,6 +257,7 @@ def test_imagined_patterns_are_those_that_the_data_allow(terms):
     after = before - seen.T @ inverse @ seen
     law, key = build(case, terms), jax.random.key(4)
     drawn = law.imagine(case["data"], case["status"], key, 20_000)[1]
+    drawn = law.image.unfold(drawn)
     along = np.random.default_rng(5).normal(size=(8, len(before)))
     sums = np.asarray(drawn).reshape(20_000, -1) @ along.T
     wanted = np.einsum("ij,jk,ik->i", along, after, along)
