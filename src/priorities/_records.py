@@ -6,15 +6,15 @@ from typing import ClassVar
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import as_float_leaf
 from jax import Array
 from jax.custom_derivatives import SymbolicZero
 from jax.scipy.special import betainc, betaln, ndtr, ndtri
 
 from priorities._distribution import (
     AbstractDistribution,
-    _inexact_arg,
     _mask_fill,
-    as_float,
+    at_one_precision,
     bounded,
     draw_spec,
     finish,
@@ -36,8 +36,8 @@ class Uniform(AbstractDistribution):
         has_icdf: Supports an inverse CDF.
     """
 
-    low: Array = eqx.field(converter=as_float)
-    high: Array = eqx.field(converter=as_float)
+    low: Array = eqx.field(converter=as_float_leaf)
+    high: Array = eqx.field(converter=as_float_leaf)
     event_dim: ClassVar[int] = 0
     bounds: ClassVar[str] = "interval"
     has_icdf: ClassVar[bool] = True
@@ -47,6 +47,7 @@ class Uniform(AbstractDistribution):
         return bounded(self, valid, self.low, self.high)
 
     def log_prob(self, value):
+        self, value = at_one_precision(self, value)
         inside = (value >= self.low) & (value <= self.high)
         return finish(self, -jnp.log(self.high - self.low), value, inside, -jnp.inf)
 
@@ -54,10 +55,12 @@ class Uniform(AbstractDistribution):
         return self.icdf(unit_draws(self, key, sample_shape))
 
     def cdf(self, value):
+        self, value = at_one_precision(self, value)
         clipped = jnp.clip(value, self.low, self.high)
         return finish(self, (clipped - self.low) / (self.high - self.low), value)
 
     def icdf(self, q):
+        self, q = at_one_precision(self, q)
         return quantile(self, self.low + q * (self.high - self.low), q)
 
 
@@ -72,8 +75,8 @@ class LogUniform(AbstractDistribution):
         has_icdf: Supports an inverse CDF.
     """
 
-    low: Array = eqx.field(converter=as_float)
-    high: Array = eqx.field(converter=as_float)
+    low: Array = eqx.field(converter=as_float_leaf)
+    high: Array = eqx.field(converter=as_float_leaf)
     event_dim: ClassVar[int] = 0
     bounds: ClassVar[str] = "interval"
     has_icdf: ClassVar[bool] = True
@@ -94,8 +97,9 @@ class LogUniform(AbstractDistribution):
         Returns:
             Log densities with negative infinity outside the support.
         """
+        self, value = at_one_precision(self, value)
         inside = (value >= self.low) & (value <= self.high)
-        safe = _mask_fill(inside, _inexact_arg(value, self.low, self.high), 1.0)
+        safe = _mask_fill(inside, value, 1.0)
         out = -jnp.log(safe) - jnp.log(self._log_ratio())
         return finish(self, out, value, inside, -jnp.inf)
 
@@ -103,10 +107,12 @@ class LogUniform(AbstractDistribution):
         return self.icdf(unit_draws(self, key, sample_shape))
 
     def cdf(self, value):
+        self, value = at_one_precision(self, value)
         clipped = jnp.clip(value, self.low, self.high)
         return finish(self, jnp.log(clipped / self.low) / self._log_ratio(), value)
 
     def icdf(self, q):
+        self, q = at_one_precision(self, q)
         return quantile(self, self.low * jnp.exp(q * self._log_ratio()), q)
 
 
@@ -121,8 +127,8 @@ class Normal(AbstractDistribution):
         has_icdf: Supports an inverse CDF.
     """
 
-    loc: Array = eqx.field(converter=as_float)
-    scale: Array = eqx.field(converter=as_float)
+    loc: Array = eqx.field(converter=as_float_leaf)
+    scale: Array = eqx.field(converter=as_float_leaf)
     event_dim: ClassVar[int] = 0
     bounds: ClassVar[str] = "real"
     has_icdf: ClassVar[bool] = True
@@ -131,6 +137,7 @@ class Normal(AbstractDistribution):
         return bounded(self, self.scale > 0, -jnp.inf, jnp.inf)
 
     def log_prob(self, value):
+        self, value = at_one_precision(self, value)
         z = (value - self.loc) / self.scale
         out = -0.5 * z**2 - jnp.log(self.scale) - _LOG_SQRT_2PI
         return finish(self, out, value, fill=-jnp.inf)
@@ -139,13 +146,16 @@ class Normal(AbstractDistribution):
         return self.loc + self.scale * u
 
     def sample(self, key, sample_shape=()):
+        self, _ = at_one_precision(self)
         noise = jax.random.normal(key, *draw_spec(self, sample_shape))
         return finish(self, self._coloured(noise))
 
     def cdf(self, value):
+        self, value = at_one_precision(self, value)
         return finish(self, ndtr((value - self.loc) / self.scale), value)
 
     def icdf(self, q):
+        self, q = at_one_precision(self, q)
         return quantile(self, self._coloured(ndtri(q)), q)
 
 
@@ -160,8 +170,8 @@ class LogNormal(AbstractDistribution):
         has_icdf: Supports an inverse CDF.
     """
 
-    loc: Array = eqx.field(converter=as_float)
-    scale: Array = eqx.field(converter=as_float)
+    loc: Array = eqx.field(converter=as_float_leaf)
+    scale: Array = eqx.field(converter=as_float_leaf)
     event_dim: ClassVar[int] = 0
     bounds: ClassVar[str] = "lower"
     has_icdf: ClassVar[bool] = True
@@ -171,16 +181,17 @@ class LogNormal(AbstractDistribution):
 
     def _z(self, value):
         """Standardized ``log(value)`` and the log itself, safe off-support."""
-        value = _inexact_arg(value, self.loc, self.scale)
         log_value = jnp.log(_mask_fill(value > 0, value, 1.0))
         return (log_value - self.loc) / self.scale, log_value
 
     def log_prob(self, value):
+        self, value = at_one_precision(self, value)
         z, log_value = self._z(value)
         out = -0.5 * z**2 - jnp.log(self.scale) - _LOG_SQRT_2PI - log_value
         return finish(self, out, value, value > 0, -jnp.inf)
 
     def sample(self, key, sample_shape=()):
+        self, _ = at_one_precision(self)
         noise = jax.random.normal(key, *draw_spec(self, sample_shape))
         return finish(self, jnp.exp(self.loc + self.scale * noise))
 
@@ -193,9 +204,11 @@ class LogNormal(AbstractDistribution):
         Returns:
             Cumulative probabilities, including zero for nonpositive values.
         """
+        self, value = at_one_precision(self, value)
         return finish(self, _mask_fill(value > 0, ndtr(self._z(value)[0]), 0.0), value)
 
     def icdf(self, q):
+        self, q = at_one_precision(self, q)
         return quantile(self, jnp.exp(self.loc + self.scale * ndtri(q)), q)
 
 
@@ -209,7 +222,7 @@ class Rayleigh(AbstractDistribution):
         has_icdf: Supports an inverse CDF.
     """
 
-    scale: Array = eqx.field(converter=as_float)
+    scale: Array = eqx.field(converter=as_float_leaf)
     event_dim: ClassVar[int] = 0
     bounds: ClassVar[str] = "lower"
     has_icdf: ClassVar[bool] = True
@@ -226,8 +239,9 @@ class Rayleigh(AbstractDistribution):
         Returns:
             Log densities with negative infinity outside the support.
         """
+        self, value = at_one_precision(self, value)
         inside = (value > 0) & (value < jnp.inf)
-        safe = _mask_fill(inside, _inexact_arg(value, self.scale), 1.0)
+        safe = _mask_fill(inside, value, 1.0)
         out = jnp.log(safe) - 2 * jnp.log(self.scale) - 0.5 * (safe / self.scale) ** 2
         return finish(self, out, value, inside, -jnp.inf)
 
@@ -235,10 +249,12 @@ class Rayleigh(AbstractDistribution):
         return self.icdf(unit_draws(self, key, sample_shape))
 
     def cdf(self, value):
+        self, value = at_one_precision(self, value)
         z = jnp.maximum(value, 0.0) / self.scale
         return finish(self, -jnp.expm1(-0.5 * z**2), value)
 
     def icdf(self, q):
+        self, q = at_one_precision(self, q)
         return quantile(self, self.scale * jnp.sqrt(-2 * jnp.log1p(-q)), q)
 
 
@@ -246,10 +262,7 @@ def _beta_log_kernel(a, b, value):
     """Beta log density at ``value`` in ``[0, 1]``, finite off the open interval."""
     log_low = jnp.log(_mask_fill(value > 0, value, 1.0))
     log_high = jnp.log1p(-_mask_fill(value < 1, value, 0.0))
-    # betaln may drop the weak type of Python-number shapes, which would
-    # promote a float32 value to float64; cast it to the promoted dtype.
-    log_norm = betaln(a, b).astype(jnp.result_type(a, b, value))
-    return (a - 1) * log_low + (b - 1) * log_high - log_norm
+    return (a - 1) * log_low + (b - 1) * log_high - betaln(a, b)
 
 
 @jax.custom_jvp
@@ -261,9 +274,8 @@ def _beta_quantile(a, b, unit):
     static: twice the bit width closes the bracket from ``log(tiny)`` to
     adjacent floats anywhere in ``(0, 1)``.
     """
-    dtype = jnp.result_type(a, b, unit)
-    finfo = jnp.finfo(dtype)
-    a, b, unit = jnp.broadcast_arrays(a, b, jnp.asarray(unit, dtype))
+    finfo = jnp.finfo(unit.dtype)
+    a, b, unit = jnp.broadcast_arrays(a, b, unit)
 
     def halve(_, bracket):
         low, high = bracket
@@ -271,7 +283,7 @@ def _beta_quantile(a, b, unit):
         below = betainc(a, b, jnp.exp(middle)) < unit
         return jnp.where(below, middle, low), jnp.where(below, high, middle)
 
-    bracket = (jnp.full(unit.shape, jnp.log(finfo.tiny)), jnp.zeros(unit.shape, dtype))
+    bracket = (jnp.full(unit.shape, jnp.log(finfo.tiny)), jnp.zeros_like(unit))
     low, high = jax.lax.fori_loop(0, 2 * finfo.bits, halve, bracket)
     return jnp.exp(0.5 * (low + high))
 
@@ -309,8 +321,8 @@ class Beta(AbstractDistribution):
         has_icdf: Supports an inverse CDF.
     """
 
-    concentration1: Array = eqx.field(converter=as_float)
-    concentration0: Array = eqx.field(converter=as_float)
+    concentration1: Array = eqx.field(converter=as_float_leaf)
+    concentration0: Array = eqx.field(converter=as_float_leaf)
     event_dim: ClassVar[int] = 0
     bounds: ClassVar[str] = "interval"
     has_icdf: ClassVar[bool] = True
@@ -321,6 +333,7 @@ class Beta(AbstractDistribution):
         )
 
     def log_prob(self, value):
+        self, value = at_one_precision(self, value)
         low = (value > 0) | ((value == 0) & (self.concentration1 == 1))
         high = (value < 1) | ((value == 1) & (self.concentration0 == 1))
         out = _beta_log_kernel(self.concentration1, self.concentration0, value)
@@ -336,6 +349,7 @@ class Beta(AbstractDistribution):
         Returns:
             Beta draws, with NaN where the shapes are invalid.
         """
+        self, _ = at_one_precision(self)
         sample_shape, dtype = draw_spec(self, sample_shape)
         # The gamma rejection sampler behind the draw needs positive shapes.
         a, b = (
@@ -353,11 +367,13 @@ class Beta(AbstractDistribution):
         Returns:
             Cumulative probabilities, clipped to the lower and upper tails.
         """
+        self, value = at_one_precision(self, value)
         unit = jnp.minimum(jnp.maximum(value, 0.0), 1.0)
         out = betainc(self.concentration1, self.concentration0, unit)
         return finish(self, out, value)
 
     def icdf(self, q):
+        self, q = at_one_precision(self, q)
         return quantile(
             self, _beta_quantile(self.concentration1, self.concentration0, q), q
         )

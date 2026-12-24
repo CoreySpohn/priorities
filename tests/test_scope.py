@@ -73,7 +73,7 @@ def test_runtime_dependencies_are_jax_equinox_and_hwoutils():
 
     The law of a set of exposures needs hwoutils for the meaning of status words. The
     Gaussian law and the testing helpers take their decompositions from it, so that a
-    NaN is kept, and the composite laws the converter of a value that may be unset.
+    NaN is kept, and every law the converters of its fields.
 
     Fails if another runtime dependency is declared or imported, or if the set of
     modules that need hwoutils changes.
@@ -94,7 +94,8 @@ def test_runtime_dependencies_are_jax_equinox_and_hwoutils():
                     needs_hwoutils.add(path.name)
     third_party = imported - set(sys.stdlib_module_names) - {"priorities"}
     assert third_party == {"jax", "equinox", "hwoutils"}
-    assert needs_hwoutils == {"_composite.py", "_gaussian.py", "_set.py", "testing.py"}
+    without = {"__init__.py", "_law.py", "_roots.py", "_transform.py", "_windows.py"}
+    assert needs_hwoutils == {path.name for path in SOURCES} - without
 
 
 def test_source_stays_inside_the_line_budget():

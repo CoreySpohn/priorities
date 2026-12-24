@@ -5,6 +5,7 @@ from abc import abstractmethod
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.precision import float_dtype
 from jax import Array
 
 from priorities._law import AbstractLaw
@@ -16,9 +17,10 @@ class AbstractDistribution(AbstractLaw):
     A distribution is a record of array parameters. It is elementwise (``event_dim``
     0) or has one event axis (``event_dim`` 1). Shapes follow one rule: a
     value is ``sample + batch + event``, where ``batch`` is the broadcast of
-    the parameter shapes. The output dtype is the promotion of the argument
-    and the parameters, so a distribution built from Python floats returns the dtype
-    of its argument.
+    the parameter shapes. The parameters are strong arrays, a Python number at the
+    active precision. An answer has the dtype of the argument: the parameters are cast
+    to it, so a law never widens a float32 value. A draw has the narrowest dtype among
+    the parameters.
 
     Subclass this directly when the mathematics is new. A named distribution that only
     fixes defaults of an existing record is a function returning that record.
@@ -116,17 +118,32 @@ class AbstractDistribution(AbstractLaw):
         """
 
 
-def as_float(x) -> Array:
-    """Convert a parameter to a floating array, keeping weak types.
+def own_dtype(dist) -> jnp.dtype:
+    """Return the narrowest floating dtype among the parameters of a distribution."""
+    dtypes = [x.dtype for x in jax.tree.leaves(dist) if eqx.is_inexact_array(x)]
+    return min(dtypes, key=lambda dtype: dtype.itemsize, default=float_dtype())
+
+
+def at_one_precision(dist, value=None):
+    """Give a law and what it is asked about one precision, that of the value.
 
     Args:
-        x: Scalar or array-like distribution parameter.
+        dist: A distribution.
+        value: Argument of one of its methods, or None for a draw. An integer or a
+            Python number has no precision of its own.
 
     Returns:
-        An array with an inexact dtype. Integer and boolean inputs are promoted.
+        The distribution and the value, with the dtype of the value if it has one, else
+        with the narrowest dtype among the parameters.
     """
-    x = jnp.asarray(x)
-    return x if jnp.issubdtype(x.dtype, jnp.inexact) else x * 1.0
+    dtype = own_dtype(dist)
+    if value is not None:
+        value = jnp.asarray(value)
+        if jnp.issubdtype(value.dtype, jnp.inexact) and not value.weak_type:
+            dtype = value.dtype
+        value = value.astype(dtype)
+    cast = lambda x: x.astype(dtype) if eqx.is_inexact_array(x) else x  # noqa: E731
+    return jax.tree.map(cast, dist), value
 
 
 def is_valid(dist: AbstractDistribution) -> Array:
@@ -151,31 +168,20 @@ def draw_spec(dist: AbstractDistribution, shape: tuple[int, ...]):
         shape: Sample shape preceding the batch.
 
     Returns:
-        The shape ``shape + batch`` and promoted parameter dtype.
+        The shape ``shape + batch`` and the narrowest floating dtype of the parameters.
     """
-    leaves = jax.tree_util.tree_leaves(dist)
-    batch = jnp.broadcast_shapes(*(leaf.shape for leaf in leaves))
-    return tuple(shape) + batch, jnp.result_type(*leaves)
-
-
-def _constant(ref, value):
-    """Build a scalar at the reference dtype, preserving its weak type."""
-    return jnp.full_like(ref, jnp.result_type(ref).type(value), shape=())
+    batch = jnp.broadcast_shapes(*(leaf.shape for leaf in jax.tree.leaves(dist)))
+    return tuple(shape) + batch, own_dtype(dist)
 
 
 def _mask_fill(mask, value, fill):
-    return jnp.where(mask, value, _constant(value, fill))
-
-
-def _inexact_arg(value, *parameters):
-    """Promote an argument before a floating operation or sentinel fill."""
-    return jnp.asarray(value, dtype=jnp.result_type(value, *parameters, 1.0))
+    """Put a number of the dtype of the values where the mask is false."""
+    return jnp.where(mask, value, jnp.asarray(fill, value.dtype))
 
 
 def _uniform(key, shape, dtype, minval):
     """Draw units with both endpoints typed to match the draw."""
-    low, high = dtype.type(minval), dtype.type(1)
-    return jax.random.uniform(key, shape, dtype, minval=low, maxval=high)
+    return jax.random.uniform(key, shape, dtype, dtype.type(minval), dtype.type(1))
 
 
 def bounded(dist: AbstractDistribution, valid, low, high) -> tuple[Array, Array]:
@@ -190,9 +196,8 @@ def bounded(dist: AbstractDistribution, valid, low, high) -> tuple[Array, Array]
     Returns:
         Lower and upper bounds, each NaN where the parameters are invalid.
     """
-    shape, _ = draw_spec(dist, ())
-    ref = sum(jnp.zeros_like(x, shape=()) for x in jax.tree_util.tree_leaves(dist))
-    bounds = (x if isinstance(x, Array) else _constant(ref, x) for x in (low, high))
+    shape, dtype = draw_spec(dist, ())
+    bounds = (jnp.asarray(x, dtype) for x in (low, high))
     return tuple(jnp.broadcast_to(_mask_fill(valid, x, jnp.nan), shape) for x in bounds)
 
 
@@ -214,7 +219,7 @@ def finish(
     inputs = jax.tree.leaves((arg, dist))
     nan = sum(jnp.isnan(x) for x in inputs) > 0
     out = _mask_fill(is_valid(dist) & inside, out, fill)
-    # Adding typed zeros promotes to the inputs' dtype and keeps weak types.
+    # Adding zeros gives the result the shape of all inputs.
     return _mask_fill(~nan, out, jnp.nan) + sum(jnp.zeros_like(x) for x in inputs)
 
 

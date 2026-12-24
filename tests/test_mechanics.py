@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from hwoutils.leaves import check_tree
 from hwoutils.numerics import eps
 
 import priorities as pr
@@ -163,9 +164,10 @@ def test_event_normal_accepts_integral_inputs(precision, compiled):
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-def test_safe_logs_use_the_parameter_and_input_precision(precision, compiled):
-    """Safe logarithms evaluate integers and narrower floats in working precision.
+def test_safe_logs_use_the_precision_of_the_input(precision, compiled):
+    """Safe logarithms evaluate integers at the parameters' precision.
 
+    A narrower float keeps its own, and equals the law whose parameters are as narrow.
     The integer is one beyond the last consecutively representable float32
     integer. Compare with an explicit promotion before evaluation. The
     Rayleigh scale keeps both the log and quadratic terms visible.
@@ -175,20 +177,60 @@ def test_safe_logs_use_the_parameter_and_input_precision(precision, compiled):
         compiled: Whether to evaluate under jit.
     """
     value = np.int32(2**24 + 1)
-    array = precision.type
-    normal = pr.LogNormal(array(16), array(0.75))
-    methods = (
-        pr.LogUniform(array(0.5), array(2**26)).log_prob,
-        normal.log_prob,
-        normal.cdf,
-        pr.Rayleigh(array(value)).log_prob,
-    )
-    for method in methods:
-        evaluate = jax.jit(lambda arg, fn=method: fn(arg)) if compiled else method
-        for arg in (value, np.float32(16_777_214)):
-            actual = evaluate(arg)
-            assert actual.dtype == precision
-            np.testing.assert_array_equal(actual, evaluate(array(arg)))
+
+    def methods(array):
+        normal = pr.LogNormal(array(16), array(0.75))
+        return (
+            pr.LogUniform(array(0.5), array(2**26)).log_prob,
+            normal.log_prob,
+            normal.cdf,
+            pr.Rayleigh(array(value)).log_prob,
+        )
+
+    def narrow(x):
+        return jnp.asarray(x, dtype=jnp.float32)
+
+    for wide, close in zip(methods(precision.type), methods(narrow), strict=True):
+        ask = jax.jit(lambda arg, fn=wide: fn(arg)) if compiled else wide
+        actual = ask(value)
+        assert actual.dtype == precision
+        np.testing.assert_array_equal(actual, ask(precision.type(value)))
+        actual = ask(np.float32(16_777_214))
+        assert actual.dtype == jnp.float32
+        ask = jax.jit(lambda arg, fn=close: fn(arg)) if compiled else close
+        np.testing.assert_array_equal(actual, ask(np.float32(16_777_214)))
+
+
+def test_a_law_holds_strong_numbers_and_widens_nothing(dist, precision):
+    """Fails if a parameter is weak, or widens the value that a law is asked about.
+
+    Every record here is made of Python numbers or default arrays. Truth: the same
+    questions in the precision of the lane, to 1,000 roundings of float32.
+    """
+    assert check_tree((dist,)) == ()
+    draws = dist.sample(jax.random.key(0), (32,))
+    assert draws.dtype == precision
+    narrow = draws.astype(jnp.float32)
+    asked = [dist.log_prob, dist.cdf, lambda x: pr.to_real(dist, x)]
+    if dist.event_dim and not dist.has_icdf:
+        asked.pop(1)
+    if dist.has_icdf:
+        asked.append(lambda x: dist.icdf(dist.cdf(x)))
+    asked.append(lambda x: pr.real_log_prob(dist, pr.to_real(dist, x)))
+    for ask in asked:
+        answer = ask(narrow)
+        assert answer.dtype == jnp.float32
+        wide = ask(narrow.astype(precision))
+        bound = 1000 * np.finfo(np.float32).eps
+        np.testing.assert_allclose(answer, wide, rtol=bound, atol=bound)
+
+
+def test_a_number_beside_a_narrow_array_does_not_widen_a_draw():
+    """Fails if one Python number turns the draws of a float32 model into float64."""
+    law = pr.TruncatedDistribution(pr.Normal(jnp.zeros(3, jnp.float32), 0.3), high=0.1)
+    for x in (law.sample(jax.random.key(0)), *law.support(), law.log_prob(0.0)):
+        assert x.dtype == jnp.float32 and x.shape == (3,)
+    assert law.base_dist.sample(jax.random.key(0)).dtype == jnp.float32
 
 
 @pytest.mark.parametrize("name", ["mixture", "event_mixture"])

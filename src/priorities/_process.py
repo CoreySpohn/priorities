@@ -3,14 +3,16 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.leaves import as_float_leaf, optional
+from hwoutils.numerics import safe_sqrt
 from jax import Array, random
 from jax.scipy.linalg import solve_triangular
 
-from priorities._distribution import as_float
 from priorities._gaussian import Gaussian, _check_names, _flat_directions, _positions
 from priorities._windows import (
     PLACES,
     WEIGHTS,
+    as_float,
     correlation,
     fade,
     fade_between,
@@ -25,12 +27,6 @@ def _seconds(value, *, signed=False):
     if not signed:
         value = eqx.error_if(value, value < 0, "time interval must be nonnegative")
     return eqx.error_if(value, ~jnp.isfinite(value), "time must be finite")
-
-
-def _root(variance):
-    """Square root whose derivative stays finite where the variance is zero."""
-    zero = variance == 0
-    return jnp.where(zero, 0.0, jnp.sqrt(jnp.where(zero, 1.0, variance)))
 
 
 def _positive(r):
@@ -87,11 +83,9 @@ class Process(eqx.Module):
     """
 
     names: tuple[str, ...] = eqx.field(static=True, converter=tuple)
-    sigma: Array = eqx.field(converter=as_float)
-    tau_s: Array = eqx.field(converter=as_float)
-    settle_s: Array | None = eqx.field(
-        default=None, converter=lambda x: None if x is None else as_float(x)
-    )
+    sigma: Array = eqx.field(converter=as_float_leaf)
+    tau_s: Array = eqx.field(converter=as_float_leaf)
+    settle_s: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
 
     def __check_init__(self):
         times = [x for x in (self.tau_s, self.settle_s) if x is not None]
@@ -126,7 +120,7 @@ class Process(eqx.Module):
         width = self.sigma
         if self.settle_s is not None:
             # At one instant a mode and the lead of its drive are independent.
-            lead = self.sigma * _root(self.settle_s / self.tau_s)
+            lead = self.sigma * safe_sqrt(self.settle_s / self.tau_s)
             width = jnp.concatenate((width, lead))
         return Gaussian(self.states, jnp.zeros_like(width), jnp.diag(width))
 
@@ -147,12 +141,14 @@ class Process(eqx.Module):
         if self.settle_s is None:
             flow, mean = jnp.exp(-b)[:, None, None], fade(b)[:, None, None]
             root = _lower([jnp.exp(-at), places * fade(at)], weights)
-            noise = (self.sigma * _root(2 * b))[:, None, None] * root
+            noise = (self.sigma * safe_sqrt(2 * b))[:, None, None] * root
             carry = jnp.concatenate((flow, mean), 1)
         else:
             a = duration_s / self.settle_s
             each = a[:, None] * places
-            size = self.sigma * jnp.sqrt(1 + self.settle_s / self.tau_s) * _root(2 * b)
+            size = (
+                self.sigma * jnp.sqrt(1 + self.settle_s / self.tau_s) * safe_sqrt(2 * b)
+            )
             near, far = fade_between(a, b), fade_twice(a, b)
             stays, seen = jnp.exp(-a), fade(a)
             flow = _table([[stays + a * near, a * near], [-b * near, stays - b * near]])
@@ -294,7 +290,7 @@ class Process(eqx.Module):
 
         # Fill null directions only for the solve, so tied and constant
         # modes have a finite derivative and acquire no extra variance.
-        scale = _root(jnp.diag(scatter))
+        scale = safe_sqrt(jnp.diag(scatter))
         scale = jnp.where(scale == 0, 1.0, scale)
         corr = scatter / jnp.outer(scale, scale)
         flat, _ = _flat_directions(corr)
