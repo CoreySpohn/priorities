@@ -203,8 +203,9 @@ class MultivariateNormal(AbstractDistribution):
         """
         triangular = jnp.all(jnp.triu(self.scale_tril, 1) == 0, (-2, -1))
         valid = triangular & jnp.all(self._diagonal() > 0, -1)
-        high = jnp.full(self.loc.shape, jnp.inf, own_dtype(self))
-        high = _mask_fill(valid[..., None], high, jnp.nan)
+        dtype = own_dtype(self)
+        high = jnp.where(valid[..., None], dtype.type(jnp.inf), dtype.type(jnp.nan))
+        high = jnp.broadcast_to(high, jnp.broadcast_shapes(self.loc.shape, high.shape))
         return -high, high
 
     def _status(self, out, arg):
@@ -221,10 +222,7 @@ class MultivariateNormal(AbstractDistribution):
         return _solve_lower(self.scale_tril, value - self.loc)
 
     def _coloured(self, u: Array) -> Array:
-        u = u[..., None, :]
-        # An infinite quantile does not reach a coordinate with a coefficient of zero.
-        u = jnp.where((self.scale_tril == 0) & jnp.isinf(u), 0.0, u)
-        return self.loc + jnp.sum(self.scale_tril * u, -1)
+        return self.loc + jnp.einsum("...ij,...j->...i", self.scale_tril, u)
 
     def log_prob(self, value):
         """Evaluate the Gaussian log density over the event axis.
@@ -263,7 +261,10 @@ class MultivariateNormal(AbstractDistribution):
         """
         self, q = at_one_precision(self, q)
         inside = _mask_fill((q >= 0) & (q <= 1), q, jnp.nan)
-        return self._mask(self._coloured(ndtri(inside)), q)
+        z = ndtri(inside)[..., None, :]
+        # An infinite quantile does not reach a coordinate with a coefficient of zero.
+        z = jnp.where((self.scale_tril == 0) & jnp.isinf(z), 0.0, z)
+        return self._mask(self.loc + jnp.sum(self.scale_tril * z, -1), q)
 
 
 class Mixture(AbstractDistribution):
