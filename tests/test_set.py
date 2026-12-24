@@ -392,7 +392,7 @@ def test_two_calls_equal_one():
             whole.mean[at],
             whole.status[at],
             GridNoise(whole.noise.before[at], whole.noise.after[at]),
-            None if whole.image is None else whole.image[at],
+            None if whole.image is None else whole.image.size[at],
             whole.response[at],
             belief,
             [READS[e] for e in exposures],
@@ -552,7 +552,8 @@ def test_shapes_are_checked():
     faults = {
         "noise.after": {"after": case["after"][:, :1, :1]},
         "status": {"model_status": np.int32(0)},
-        "image": {"image": case["image"][0]},
+        "size must be": {"image": case["image"][0]},
+        "image": {"image": case["image"][:, 1:]},
         "response": {"response": case["response"][0]},
         "one position per column": {"response": case["response"][..., :1]},
     }
