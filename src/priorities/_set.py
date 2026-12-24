@@ -451,15 +451,13 @@ class SetLaw(AbstractLaw):
         light = law._read(light + draw(early, law.before), law.kernel)
         return data + light + draw(late, law.after)
 
-    def imagine(self, data, status, key: Array, count: int) -> tuple["Scored", tuple]:
-        """Draw the patterns behind ``image`` as they may be, without and with data.
+    def imagine(self, data, status, key: Array, count: int) -> tuple["Scored", Array]:
+        """Draw the patterns behind ``image`` as they may be, given data.
 
         A pattern of the law has a standard deviation of one in every pixel. The mean
-        square of the draws with data says how large the light is that the data hold,
-        over the size that the law gives it, and they show how near pixels go together.
-
-        Each of them comes from one without data, and is the same where the data say
-        nothing. So a comparison of the two scatters by what the data change alone.
+        square of these draws says how large the light is that the data hold, over the
+        size that the law gives it, and they show how near pixels go together. Where
+        data say nothing a draw is one from before the data.
 
         Args:
             data: Recorded data, as :meth:`given` takes them.
@@ -468,8 +466,7 @@ class SetLaw(AbstractLaw):
             count: Number of draws.
 
         Returns:
-            The score of the data, and two sets of patterns ``(count, M, ny, nx)``:
-            without and with the data.
+            The score of the data, and the patterns ``(count, M, ny, nx)``.
         """
         scored = self.given(data, status)
         seen = self._predicted & ~is_unknown(jnp.broadcast_to(status, self.mean.shape))
@@ -485,8 +482,7 @@ class SetLaw(AbstractLaw):
         kernel = self.noise.kernel
         if kernel is not None:
             back = couple_transposed(back, kernel, image.size.shape[1:])
-        more = image.collect(back)
-        return scored, (image.unfold(white), image.unfold(white + more))
+        return scored, image.unfold(white + image.collect(back))
 
     def log_prob(self, value: Array) -> Array:
         """Return the log density of data, all of them good.
