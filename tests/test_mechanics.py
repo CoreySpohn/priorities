@@ -57,6 +57,9 @@ def test_value_shape_is_sample_then_batch_then_event():
     assert mixture.sample(key, (2,)).shape == (2, 4)
     assert mixture.log_prob(jnp.zeros((2, 4))).shape == (2, 4)
     assert mixture.support()[0].shape == (4,)
+    shared = pr.Mixture(jnp.zeros((4, 3)), pr.Normal(jnp.zeros(3), 1.0))
+    draws = shared.sample(key, (4,))
+    assert draws.shape == (4, 4) and jnp.unique(draws).size == 16
     stacked = pr.Mixture(jnp.zeros(4), event)
     assert stacked.sample(key, (2,)).shape == (2, 3)
     assert stacked.log_prob(jnp.zeros((2, 3))).shape == (2,)

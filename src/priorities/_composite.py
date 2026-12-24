@@ -126,9 +126,7 @@ class TruncatedDistribution(AbstractDistribution):
         """
         self, value = at_one_precision(self, value)
         low, high = self.support()
-        out = self.base_dist.log_prob(value)
-        mass = self._mass()[1]
-        out -= jnp.log(mass)
+        out = self.base_dist.log_prob(value) - jnp.log(self._mass()[1])
         return finish(self, out, value, (value >= low) & (value <= high), -jnp.inf)
 
     def sample(self, key, sample_shape=()):
@@ -205,9 +203,8 @@ class MultivariateNormal(AbstractDistribution):
         """
         triangular = jnp.all(jnp.triu(self.scale_tril, 1) == 0, (-2, -1))
         valid = triangular & jnp.all(self._diagonal() > 0, -1)
-        dtype = own_dtype(self)
-        high = jnp.where(valid[..., None], dtype.type(jnp.inf), dtype.type(jnp.nan))
-        high = jnp.broadcast_to(high, jnp.broadcast_shapes(self.loc.shape, high.shape))
+        high = jnp.full(self.loc.shape, jnp.inf, own_dtype(self))
+        high = _mask_fill(valid[..., None], high, jnp.nan)
         return -high, high
 
     def _status(self, out, arg):
@@ -224,7 +221,10 @@ class MultivariateNormal(AbstractDistribution):
         return _solve_lower(self.scale_tril, value - self.loc)
 
     def _coloured(self, u: Array) -> Array:
-        return self.loc + jnp.einsum("...ij,...j->...i", self.scale_tril, u)
+        u = u[..., None, :]
+        # An infinite quantile does not reach a coordinate with a coefficient of zero.
+        u = jnp.where((self.scale_tril == 0) & jnp.isinf(u), 0.0, u)
+        return self.loc + jnp.sum(self.scale_tril * u, -1)
 
     def log_prob(self, value):
         """Evaluate the Gaussian log density over the event axis.
@@ -313,11 +313,9 @@ class Mixture(AbstractDistribution):
         """
         low, high = self.component_distribution.support()
         axis = -1 - self.event_dim
-        valid = jnp.isfinite(logsumexp(self.mixing_logits, -1))
-        valid = self._over_event(valid)
-        return _mask_fill(valid, low.min(axis), jnp.nan), _mask_fill(
-            valid, high.max(axis), jnp.nan
-        )
+        valid = self._over_event(jnp.isfinite(logsumexp(self.mixing_logits, -1)))
+        ends = low.min(axis), high.max(axis)
+        return tuple(_mask_fill(valid, end, jnp.nan) for end in ends)
 
     def log_prob(self, value):
         """Evaluate the mixture log density by marginalizing the components.
@@ -349,13 +347,16 @@ class Mixture(AbstractDistribution):
         """
         self, _ = at_one_precision(self)
         key_index, key_draw = jax.random.split(key)
-        draws = self.component_distribution.sample(key_draw, sample_shape)
+        parts, valid = self.component_distribution, is_valid(self)
+        # Weights with more batch axes than the components need events of their own.
+        more = valid.shape[: valid.ndim + 1 - is_valid(parts).ndim]
+        draws = parts.sample(key_draw, (*sample_shape, *more))
         lead = draws.shape[: draws.ndim - 1 - self.event_dim]
         index = _mixture_index(key_index, self.mixing_logits, lead)
         index = self._over_event(index[..., None])
         out = jnp.take_along_axis(draws, index, -1 - self.event_dim)
         out = out.squeeze(-1 - self.event_dim)
-        return _mask_fill(self._over_event(is_valid(self)), out, jnp.nan)
+        return _mask_fill(self._over_event(valid), out, jnp.nan)
 
     def cdf(self, value):
         """Evaluate the weighted cumulative probabilities of scalar components.
