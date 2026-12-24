@@ -238,9 +238,12 @@ def test_imagined_patterns_are_those_that_the_data_allow(terms):
     miss = miss - 0.7 * case["response"].ravel()
     after = before - seen.T @ inverse @ seen
     law, key = build(case, terms), jax.random.key(4)
-    drawn = law.imagine(case["data"], case["status"], key, 20_000)[1]
+    first, drawn = law.imagine(case["data"], case["status"], key, 20_000)[1]
     along = np.random.default_rng(5).normal(size=(8, len(before)))
     sums = np.asarray(drawn).reshape(20_000, -1) @ along.T
+    without = np.asarray(first).reshape(20_000, -1) @ along.T
+    wanted = np.einsum("ij,jk,ik->i", along, before, along)
+    np.testing.assert_allclose(without.var(axis=0), wanted, rtol=0.05)
     wanted = np.einsum("ij,jk,ik->i", along, after, along)
     np.testing.assert_allclose(sums.var(axis=0), wanted, rtol=0.05)
     scatter = np.sqrt(wanted / 20_000).max()
