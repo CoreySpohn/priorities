@@ -103,7 +103,8 @@ def test_faulty_parts_are_caught(shift, width, stated, match):
 
     The parameters are the mean and the log width of a normal, with information 1 and
     2. The fault is 10 percent of a width, 10 percent of the width, or 20 percent of
-    the information. Fails if one of the three is not compared with the others.
+    the information. Fails if one of the three is not compared with the others, or if
+    the chance of a false alarm is not shared by the five averages and both signs.
     """
 
     def log_prob(theta, value):
@@ -114,7 +115,7 @@ def test_faulty_parts_are_caught(shift, width, stated, match):
 
     theta, information = jnp.zeros(2), jnp.diag(jnp.array([1.0, 2.0]))
     check_scores(draw, log_prob, theta, information, key=KEY)
-    with pytest.raises(AssertionError, match=match):
+    with pytest.raises(AssertionError, match=f"(?s){match}.*allowed 5.20 of them"):
         check_scores(
             lambda key: draw(key, shift, width),
             log_prob,
@@ -122,6 +123,26 @@ def test_faulty_parts_are_caught(shift, width, stated, match):
             stated * information,
             key=KEY,
         )
+
+
+def test_a_fault_along_the_weakest_combination_is_caught():
+    """Fails if the scores are not turned to combinations of unit information.
+
+    Two of three parameters do nearly the same. The draws are off by a tenth of a width
+    where the two differ: ten standard errors in the weakest combination, and a
+    twentieth of one in any other.
+    """
+    columns = jnp.array([[1.0, 1.0, 0.0], [1.0, 1.02, 0.0], [0.0, 0.0, 1.0]])
+    off = 0.1 * jnp.array([1.0, -1.0, 0.0]) / 2**0.5
+
+    def log_prob(theta, value):
+        return -0.5 * jnp.sum((value - columns @ theta) ** 2)
+
+    def draw(key):
+        return off + jax.random.normal(key, (3,))
+
+    with pytest.raises(AssertionError, match="mean score"):
+        check_scores(draw, log_prob, jnp.zeros(3), key=KEY)
 
 
 def test_a_discrete_law_is_summed_over_its_outcomes():
@@ -172,7 +193,8 @@ def test_a_rare_outcome_does_not_fail_a_correct_law():
 
     Fails if the limit comes from the scatter of the draws, which is zero when none
     came: that refuses a correct law in 37 percent of runs. A sampler that is wrong by
-    a factor of 20, or that returns something else, must still fail.
+    a factor of 20, or that returns something else, must still fail. So must one that
+    draws an outcome too seldom, when many others share what it lacks.
     """
     rate, outcomes = jnp.array([1e-4]), jnp.array([False, True])
     for seed in range(8):
@@ -199,6 +221,12 @@ def test_a_rare_outcome_does_not_fail_a_correct_law():
             key=KEY,
             outcomes=outcomes.astype(int),
         )
+    # 430 of 1,000 where 500 are due is too few, and 285 where 250 are due is not much.
+    kinds = jnp.arange(3)
+    values = jnp.repeat(kinds, jnp.array([430, 285, 285]), total_repeat_length=1000)
+    chance = jnp.array([0.5, 0.25, 0.25])
+    with pytest.raises(AssertionError, match="outcome 0 came 430"):
+        _check_counts(lambda i: values[i], jnp.arange(1000), kinds, chance, 1e-3)
 
 
 @pytest.mark.parametrize("rate", [1e-4, 0.01, 0.5])

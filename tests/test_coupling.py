@@ -263,11 +263,18 @@ def test_a_level_alone():
         np.testing.assert_allclose(got, want, 0, 1e-10)
 
 
+def test_an_alternating_offset_is_positive_at_the_first_column():
+    """Fails if the sign is turned. A density cannot tell, but an image of it can."""
+    images = ReadOffsets([0.0], [0.0], [2.0]).images(jnp.eye(6)[:, 5:], (2, 3))
+    np.testing.assert_array_equal(images[0, ..., 0], [[2.0, -2.0, 2.0]] * 2)
+
+
 def test_the_stated_error_covers_the_true_one():
     """The error is stated one to five times too large, or the score is refused.
 
     Even light and offsets wider than the noise add up the links that are left out along
-    whole lines, which makes the error a first order one.
+    whole lines, which makes the error a first order one. Under a wide image a pixel
+    that is hardly measured in any exposure needs the refinement of the solve.
 
     Fails if the error of the volume is not estimated for unknowns of many pixels, or if
     a strong coupling is scored as if it were exact.
@@ -275,13 +282,21 @@ def test_the_stated_error_covers_the_true_one():
     even = {key: np.full(3, 10.0) for key in ("row", "column")}
     even["before"] = np.ones((3, 10, 10))
     even["after"] = np.full(SHAPE, 0.01)
-    cases = [make(share=share) | even for share in (0.01, 0.04, 0.1)]
-    results = score(cases, "kernel offsets unknowns")
-    for case, (found, error, _) in zip(cases[:2], results[:2], strict=True):
-        true = abs(found[0] - dense_log_prob(case, "kernel offsets unknowns").real)
-        assert true < error < 5 * true
-    found, error, status = results[2]
-    assert error > 0.01 and found[0] == -np.inf and status == INACCURATE
+    cases = [make(share=share) | even for share in (0.01, 0.04, 0.07)]
+    lines = score(cases, "kernel offsets unknowns")
+    found, error, status = lines.pop()
+    assert 0.01 < error < 0.02 and found[0] == -np.inf and status == INACCURATE
+    lost = make(integrations=1, share=0.01)
+    lost["image"] = 100 * lost["image"]
+    lost["after"][:, 4, 4] = 1e4
+    image = score([lost] * 3, "kernel image unknowns")[:1]
+    for terms, some, results in (
+        ("kernel offsets unknowns", cases[:2], lines),
+        ("kernel image unknowns", [lost], image),
+    ):
+        for case, (found, error, _) in zip(some, results, strict=True):
+            true = abs(found[0] - dense_log_prob(case, terms).real)
+            assert true < error < 5 * true, terms
 
 
 @pytest.mark.medium(reason="one program for second derivatives in 13 arrays")

@@ -91,6 +91,62 @@ def test_draw_check_rejects_a_wrong_scale(name, dists):
     assert float(ks_distance(dists[name], draws)) > KS_SCALE / math.sqrt(N_DRAWS)
 
 
+class Open(pr.Uniform):
+    """A uniform law that has a density above its interval too."""
+
+    def log_prob(self, value):
+        return jnp.where(value > self.high, 0.0, super().log_prob(value))
+
+
+class Loud(pr.Normal):
+    """A normal law whose density is 1 percent too large."""
+
+    def log_prob(self, value):
+        return super().log_prob(value) + 0.01
+
+
+class Wide(pr.Normal):
+    """A normal law that draws 3.5 percent too wide."""
+
+    def sample(self, key, sample_shape=()):
+        return 1.035 * super().sample(key, sample_shape)
+
+
+@pytest.mark.float64_only(reason="uses the float64 check_distribution reference bounds")
+@pytest.mark.parametrize(
+    ("law", "match", "count"),
+    [
+        (Open, "off support", QUANTILE_DRAWS),
+        (Loud, "d cdf", QUANTILE_DRAWS),
+        (Wide, "KS distance", N_DRAWS),
+    ],
+)
+def test_the_check_refuses_a_law_that_disagrees_with_itself(law, match, count):
+    """Fails if check_distribution lets one of its comparisons pass.
+
+    A width of 1.035 gives a distance of 0.008 to 0.010, and the limit is 0.006.
+    """
+    with pytest.raises(AssertionError, match=match):
+        check_distribution(law(0.0, 1.0), jax.random.key(0), n_draws=count)
+
+
+def test_no_draw_is_the_end_of_an_open_support():
+    """Fails if a quantile is taken of a uniform number that is exactly zero.
+
+    In 32 bits that is one draw of 8 million. This key has three, and a Rayleigh law
+    has no density there.
+    """
+    shape = (4_000_000,)
+
+    @jax.jit
+    def least(key):
+        units = jax.random.uniform(key, shape, jnp.float32)
+        return units.min(), pr.Rayleigh(jnp.float32(0.3)).sample(key, shape).min()
+
+    unit, draw = least(jax.random.key(7))
+    assert unit == 0 and draw > 0
+
+
 def test_event_mixture_draws_follow_a_projection(dists):
     """Projected draws of the event mixture follow the projected mixture.
 
@@ -270,7 +326,7 @@ def test_the_law_of_a_wide_interval_passes_the_checks():
 # One parameter of each record, moved outside its domain.
 INVALID = {
     "uniform": (lambda m: m.high, -2.0),
-    "log_uniform": (lambda m: m.low, -0.3),
+    "log_uniform": (lambda m: m.low, 0.0),
     "normal": (lambda m: m.scale, -1.3),
     "log_normal": (lambda m: m.scale, -0.6),
     "rayleigh": (lambda m: m.scale, 0.0),
@@ -280,6 +336,8 @@ INVALID = {
     "truncated_beta": (lambda m: m.base_dist.concentration1, -0.867),
     "mixture": (lambda m: m.component_distribution.scale, [0.5, -1.0, 2.0]),
     "multivariate_normal": (lambda m: m.scale_tril, -np.array(CHOLESKY)),
+    # An entry just above the diagonal, as in a covariance or a transposed root.
+    "multivariate_normal, full": (lambda m: m.scale_tril, np.eye(3) + np.eye(3, k=1)),
     "event_mixture": (lambda m: m.mixing_logits, [-np.inf, -np.inf]),
 }
 
@@ -301,7 +359,7 @@ def test_invalid_parameters_give_zero_mass(name, dists):
     accept the step) or raises inside a compiled chain. The parameters reach
     the distribution as traced arguments. A NaN parameter gives NaN, not -inf. Exact.
     """
-    dist = dists[name]
+    dist = dists[name.partition(",")[0]]
     value = _interior(dist)
     bad = _invalid(name, dist)
 

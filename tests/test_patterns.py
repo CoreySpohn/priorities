@@ -181,11 +181,12 @@ def test_patterns_are_a_dense_normal_law(terms):
 def test_the_unit_of_a_pattern_of_unknown_size_does_not_count():
     """Another unit of the number that it follows, or another sign, changes nothing.
 
-    Fails if the density holds the volume of the images that are left out.
+    Nor does a third pattern that follows from the two others. Fails if the density
+    holds the volume of the images that are left out, or counts one of them twice.
     """
     terms = "loads grain free"
     case = make(terms)
-    turn = np.array([[3.0, 1e3], [-2.0, 0.5]])
+    turn = np.array([[3.0, 1e3, 0.1], [-2.0, 0.5, 1 / 7]])
     first, second = (
         build({**case, "free": free}, terms).given(case["data"], case["status"])
         for free in (case["free"], case["free"] @ turn)
@@ -265,6 +266,25 @@ def test_imagined_patterns_are_those_that_the_data_allow(terms):
     scatter = np.sqrt(wanted / 20_000).max()
     middle = along @ seen.T @ inverse @ miss
     np.testing.assert_allclose(sums.mean(axis=0), middle, 0, 4 * scatter)
+
+
+def test_an_imagined_pixel_has_a_noise_of_its_own():
+    """Fails if the shared value and the noise of an imagined set come from one key.
+
+    One pixel holds a pattern, a gain and noise, with a variance of one each. The data
+    leave two thirds of the variance of the pattern, and 100,000 draws give that to
+    0.5 percent. With one key it would be 0.90.
+    """
+
+    @jax.jit
+    def variance(key):
+        one = jnp.ones((1, 1, 1))
+        gain = Gaussian(("gain",), jnp.zeros(1), jnp.eye(1))
+        noise, sound = GridNoise(one, 0 * one), jnp.zeros(one.shape, jnp.int32)
+        law = SetLaw(one, sound, noise, one, one[None], gain, ((0,),))
+        return law.imagine(one, 0, key, 100_000)[1].var()
+
+    np.testing.assert_allclose(variance(jax.random.key(0)), 2 / 3, rtol=0.02)
 
 
 def test_a_derivative_in_the_size_follows_the_dense_law():
