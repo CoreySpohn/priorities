@@ -96,9 +96,10 @@ class AbstractSum(AbstractLaw):
     def log_chance_above(self, value, nodes: int = _NODES) -> Array:
         """Return the log of the chance to lie above a value.
 
-        With 64 nodes it is right to about 1e-12 of itself, also far in the tail. The
-        exception is a sum of very few counts with little read noise, whose values lie
-        in narrow heaps. An answer that the nodes do not resolve to about 1e-4 is NaN:
+        With 64 nodes it is right to about 1e-12 of itself, also far in the tail, and
+        to 1e-9 for the difference of two equal squares close to zero. The exception is
+        a sum of very few counts with little read noise, whose values lie in narrow
+        heaps. An answer that the nodes do not resolve to about 1e-4 is NaN:
         ask with more of them.
 
         Args:
@@ -595,6 +596,15 @@ class IndependentSum(AbstractSum):
 
         Args:
             key: PRNG key.
+
+        Raises:
+            ValueError: A part is one law for several of the batch, which would give
+                them all the same draw of it.
         """
+        if any(part.mean.shape != self.mean.shape for part in self.parts):
+            raise ValueError(
+                f"the laws of the batch {self.mean.shape} share a part: give each its "
+                "own, by broadcasting what the part is made of"
+            )
         keys = jax.random.split(key, len(self.parts))
         return sum(part.sample(k) for part, k in zip(self.parts, keys, strict=True))

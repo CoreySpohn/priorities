@@ -273,3 +273,12 @@ def test_what_is_refused():
         pr.QuadraticLight([1.0], still=[-1.0])
     with pytest.raises(ValueError, match="even"):
         pr.QuadraticLight([1.0]).log_chance_above(1.0, nodes=33)
+
+
+def test_a_part_that_many_laws_share_is_not_drawn():
+    """Fails if the laws of a batch get the same draw of a part and hang together."""
+    noise = pr.QuadraticLight([0.0], linear=[1.0])
+    both = pr.IndependentSum((noise, pr.QuadraticLight(jnp.ones((2, 1)))))
+    assert both.variance.shape == (2,)
+    with pytest.raises(ValueError, match="share a part"):
+        both.sample(jax.random.key(0))
