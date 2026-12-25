@@ -10,7 +10,12 @@ import numpy as np
 import pytest
 from scipy.integrate import quad
 
-from priorities import Process, product_correlation, window_correlation
+from priorities import (
+    Process,
+    correlation,
+    product_correlation,
+    window_correlation,
+)
 from priorities._windows import fade, fade_between
 
 pytestmark = pytest.mark.float64_only(reason="times in seconds over years")
@@ -57,6 +62,9 @@ def test_a_history_has_these_window_means(settle_s):
     for i, (t, u) in enumerate(zip(start, stop, strict=True)):
         belief, clock = drift.advance(belief, t - clock, u - t, str(i)), u
     alike = window_correlation(drift.correlation, start, stop)
+    lag_s = np.array([0.0, 50.0, 800.0, 9e3])
+    found = correlation(lag_s, drift.tau_s, drift.settle_s)
+    np.testing.assert_allclose(found, drift.correlation(lag_s), rtol=1e-13)
     for k, name in enumerate(drift.names):
         rows = belief.select([f"{i}:{name}" for i in range(len(places))]).root
         np.testing.assert_allclose(alike[k], rows @ rows.T, atol=1e-10)
