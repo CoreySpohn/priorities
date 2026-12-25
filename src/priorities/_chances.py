@@ -34,6 +34,7 @@ _HALVINGS = 40  # tol: algorithm, of the logarithm of where the path crosses
 _NEAREST = 1e-8  # tol: algorithm, least distance of the path from zero, in 1 / width
 _APART = 1e-3  # tol: algorithm, between two halves of the nodes; the error is less
 _LEAN = 0.1  # tol: algorithm, least bend of a path that has to go around a pole
+_THIN = 4.0  # tol: algorithm, log of how much the nodes of a straight path thin out
 _ALMOST_NORMAL = 0.05  # tol: algorithm, square over linear part of a mode
 
 
@@ -205,7 +206,8 @@ class _Path(NamedTuple):
         toward = jnp.where(x * width > road.center, 1.0, -1.0)
         space = jnp.where(toward > 0, high - cross, cross - low)
         bend = toward * jnp.maximum(toward * bend, _LEAN / space)
-        bend = jnp.where(jnp.isfinite(low) | jnp.isfinite(high), bend, 0.0)
+        poles = jnp.isfinite(low) | jnp.isfinite(high)
+        bend = jnp.where(poles, bend, 0.0)
         stiff = jnp.abs(bend) * road.stiff / width
 
         def at(y):
@@ -224,10 +226,15 @@ class _Path(NamedTuple):
         nothing = jnp.log(jnp.finfo(x.dtype).eps) - 4
         alive = fall(tries) - fall(jnp.zeros_like(x)) > nothing
         far = 1.45 * jnp.max(jnp.where(alive, tries, size), axis=0)
-        step = jnp.arcsinh(far / size) / nodes
+        # The nodes lie closest at the saddle point. Around a pole the integrand fades
+        # as a power, and they thin out all the way. That of counts can come back.
+        last = jnp.arcsinh(far / size)
+        last = jnp.where(poles, last, jnp.minimum(last, _THIN))
+        unit = far / jnp.sinh(last)
+        step = last / nodes
         u = step * jnp.arange(nodes + 1, dtype=x.dtype).reshape(-1, *ones)
-        s, turn = at(size * jnp.sinh(u))
-        ds = turn * size * jnp.cosh(u) * step
+        s, turn = at(unit * jnp.sinh(u))
+        ds = turn * unit * jnp.cosh(u) * step
         return cls(s, ds.at[0].multiply(0.5))
 
 

@@ -100,6 +100,7 @@ def test_ends_and_a_law_without_scatter():
     )
 
 
+@pytest.mark.medium(reason="slopes of three laws, forward and reverse")
 def test_slopes_are_those_of_the_chance():
     """Fails if a slope misses that a path or a unit moves with the law.
 
