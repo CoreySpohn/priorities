@@ -84,6 +84,25 @@ def test_a_knee_against_the_law_of_bessel(slope):
         assert_allclose(found, 9.0 * 2 / length * kept, rtol=rtol)
 
 
+@pytest.mark.parametrize(
+    ("slope", "eight"), [(-5 / 3, (0.732, 0.950)), (-2.5, (0.525, 0.819))]
+)
+def test_the_change_between_two_instants_that_are_close(slope, eight):
+    """Fails if a knee moves less at short lags than its page says.
+
+    The variance of the change is twice the variance times one less the correlation, so
+    a small error of the correlation can be most of it. The lags are 0.003 and 0.01
+    memories, and the truth is the law of Bessel.
+    """
+    lags = np.array([0.003, 0.01])
+    memory_s = 1 / (2 * np.pi * 1e-4)
+    for pieces, share, atol in ((8, eight, 1e-3), (32, (1.0, 1.0), 0.013)):
+        one = Process.from_knee(("a",), 3.0, 1e-4, slope, pieces)
+        table = one.covariance([0.0, *(lags * memory_s)])[0, 0, :, 0]
+        found = (table[0] - table[1:]) / 9.0
+        assert_allclose(found / (1 - bessel(lags, slope)), share, atol=atol)
+
+
 def test_knees_of_several_modes():
     """Fails if a mode reads the pieces of another one, or a slope that has no such
     pieces is taken."""

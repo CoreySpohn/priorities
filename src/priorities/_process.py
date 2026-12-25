@@ -231,9 +231,16 @@ class Process(eqx.Module):
         positive shares, an integral over their times that a rule of Gauss and Jacobi
         takes. With eight pieces and a slope of -5/3 or steeper, the variance of a mean
         is right to 6e-5 over 0.1 memories, and to 6e-7 over one or more. The
-        correlation errs by at most 2e-3 for a slope of -5/3 and 2e-6 for -11/3. Flatter
+        correlation errs by at most 6e-3 for a slope of -5/3 and 3e-6 for -11/3. Flatter
         spectra have more power at high frequencies and need more pieces: with a slope
-        of -1.3 eight of them are right to 9e-4 and 2e-2.
+        of -1.3 eight of them are right to 9e-4 and 8e-2.
+
+        **Two instants that are close need more pieces.** The fastest piece has a time
+        of its own, and below it a mode moves less than the spectrum says. For a slope
+        of -5/3 the variance of the change between two instants is 5 percent too small
+        at 0.01 memories with eight pieces, 27 percent at 0.003 and 47 percent at 0.001.
+        For -2.5 it is 18, 48 and 68 percent. With 32 pieces it is right to 2 percent
+        from 0.003 memories on. Slopes of -2 and -4 are exact at any lag.
 
         Args:
             names: The modes.
