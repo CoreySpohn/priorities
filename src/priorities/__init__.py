@@ -47,7 +47,7 @@ from priorities._set import (
     chi_square_sd,
 )
 from priorities._transform import from_real, real_log_prob, to_real
-from priorities._windows import correlation, product_correlation
+from priorities._windows import correlation, forgotten, product_correlation
 
 __all__ = [
     "INACCURATE",
@@ -81,6 +81,7 @@ __all__ = [
     "__version__",
     "chi_square_sd",
     "correlation",
+    "forgotten",
     "from_real",
     "pixel_root",
     "product_correlation",

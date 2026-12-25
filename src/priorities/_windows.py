@@ -212,13 +212,27 @@ def correlation(lag_s: Array, tau_s: Array, settle_s: Array | None = None) -> Ar
     Returns:
         Correlations, shape ``(*tau_s.shape, *lag_s.shape)``.
     """
+    a, b = _in_memories(lag_s, tau_s, settle_s)
+    return jnp.exp(-b) if a is None else jnp.exp(-a) + a * fade_between(a, b)
+
+
+def forgotten(lag_s: Array, tau_s: Array, settle_s: Array | None = None) -> Array:
+    """Return one less the :func:`correlation`, with all digits after a short time.
+
+    It is the chance that the wait of the memory and then that of settling, each
+    exponential, are both over. The arguments and the shape are those of
+    :func:`correlation`.
+    """
+    a, b = _in_memories(lag_s, tau_s, settle_s)
+    return -jnp.expm1(-b) if a is None else a * b * fade(a, b)
+
+
+def _in_memories(lag_s, tau_s, settle_s):
+    """Return a time in settling times, or None without one, and in memories."""
     lag, tau = as_float(lag_s), as_float(tau_s)
     shape = tau.shape + (1,) * lag.ndim
-    b = lag / tau.reshape(shape)
-    if settle_s is None:
-        return jnp.exp(-b)
-    a = lag / as_float(settle_s).reshape(shape)
-    return jnp.exp(-a) + a * fade_between(a, b)
+    a = None if settle_s is None else lag / as_float(settle_s).reshape(shape)
+    return a, lag / tau.reshape(shape)
 
 
 def product_chains(one, other, start_s, stop_s):

@@ -66,6 +66,7 @@ FUNCTIONS = {
     "from_real",
     "real_log_prob",
     "correlation",
+    "forgotten",
     "product_correlation",
 }
 
