@@ -1,11 +1,11 @@
 """Elementwise records: one distribution per class, array parameters only."""
 
-import math
 from typing import ClassVar
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.constants import log_sqrt_2pi
 from hwoutils.leaves import as_float_leaf
 from jax import Array
 from jax.custom_derivatives import SymbolicZero
@@ -19,10 +19,8 @@ from priorities._distribution import (
     draw_spec,
     finish,
     quantile,
-    unit_draws,
+    sample_by_quantile,
 )
-
-_LOG_SQRT_2PI = 0.5 * math.log(2 * math.pi)
 
 
 class Uniform(AbstractDistribution):
@@ -51,8 +49,7 @@ class Uniform(AbstractDistribution):
         inside = (value >= self.low) & (value <= self.high)
         return finish(self, -jnp.log(self.high - self.low), value, inside, -jnp.inf)
 
-    def sample(self, key, sample_shape=()):
-        return self.icdf(unit_draws(self, key, sample_shape))
+    sample = sample_by_quantile
 
     def cdf(self, value):
         self, value = at_one_precision(self, value)
@@ -103,8 +100,7 @@ class LogUniform(AbstractDistribution):
         out = -jnp.log(safe) - jnp.log(self._log_ratio())
         return finish(self, out, value, inside, -jnp.inf)
 
-    def sample(self, key, sample_shape=()):
-        return self.icdf(unit_draws(self, key, sample_shape))
+    sample = sample_by_quantile
 
     def cdf(self, value):
         self, value = at_one_precision(self, value)
@@ -139,7 +135,7 @@ class Normal(AbstractDistribution):
     def log_prob(self, value):
         self, value = at_one_precision(self, value)
         z = (value - self.loc) / self.scale
-        out = -0.5 * z**2 - jnp.log(self.scale) - _LOG_SQRT_2PI
+        out = -0.5 * z**2 - jnp.log(self.scale) - log_sqrt_2pi
         return finish(self, out, value, fill=-jnp.inf)
 
     def _coloured(self, u: Array) -> Array:
@@ -187,7 +183,7 @@ class LogNormal(AbstractDistribution):
     def log_prob(self, value):
         self, value = at_one_precision(self, value)
         z, log_value = self._z(value)
-        out = -0.5 * z**2 - jnp.log(self.scale) - _LOG_SQRT_2PI - log_value
+        out = -0.5 * z**2 - jnp.log(self.scale) - log_sqrt_2pi - log_value
         return finish(self, out, value, value > 0, -jnp.inf)
 
     def sample(self, key, sample_shape=()):
@@ -245,8 +241,7 @@ class Rayleigh(AbstractDistribution):
         out = jnp.log(safe) - 2 * jnp.log(self.scale) - 0.5 * (safe / self.scale) ** 2
         return finish(self, out, value, inside, -jnp.inf)
 
-    def sample(self, key, sample_shape=()):
-        return self.icdf(unit_draws(self, key, sample_shape))
+    sample = sample_by_quantile
 
     def cdf(self, value):
         self, value = at_one_precision(self, value)
