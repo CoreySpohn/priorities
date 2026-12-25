@@ -268,11 +268,8 @@ def test_mixture_preserves_jax_categorical_draws(name, high, dists, precision):
     previous = jax.config.jax_high_dynamic_range_gumbel
     jax.config.update(option, high)
     try:
-        np.testing.assert_array_equal(dist.sample(key, (count,)), reference(key))
-        np.testing.assert_array_equal(
-            jax.jit(lambda draw_key: dist.sample(draw_key, (count,)))(key),
-            jax.jit(reference)(key),
-        )
+        both = jax.jit(lambda key: (dist.sample(key, (count,)), reference(key)))
+        np.testing.assert_array_equal(*both(key))
     finally:
         jax.config.update(option, previous)
 

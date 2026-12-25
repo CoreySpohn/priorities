@@ -275,12 +275,16 @@ def test_an_imagined_pixel_has_a_noise_of_its_own():
     leave two thirds of the variance of the pattern, and 100,000 draws give that to
     0.5 percent. With one key it would be 0.90.
     """
-    one = jnp.ones((1, 1, 1))
-    gain = Gaussian(("gain",), jnp.zeros(1), jnp.eye(1))
-    noise = GridNoise(one, 0 * one)
-    law = SetLaw(one, jnp.zeros((1, 1, 1), int), noise, one, one[None], gain, ((0,),))
-    drawn = law.imagine(one, 0, jax.random.key(0), 100_000)[1]
-    np.testing.assert_allclose(drawn.var(), 2 / 3, rtol=0.02)
+
+    @jax.jit
+    def variance(key):
+        one = jnp.ones((1, 1, 1))
+        gain = Gaussian(("gain",), jnp.zeros(1), jnp.eye(1))
+        noise, sound = GridNoise(one, 0 * one), jnp.zeros(one.shape, jnp.int32)
+        law = SetLaw(one, sound, noise, one, one[None], gain, ((0,),))
+        return law.imagine(one, 0, key, 100_000)[1].var()
+
+    np.testing.assert_allclose(variance(jax.random.key(0)), 2 / 3, rtol=0.02)
 
 
 def test_a_derivative_in_the_size_follows_the_dense_law():

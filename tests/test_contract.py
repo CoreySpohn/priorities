@@ -106,23 +106,28 @@ class Loud(pr.Normal):
 
 
 class Wide(pr.Normal):
-    """A normal law that draws 10 percent too wide."""
+    """A normal law that draws 3.5 percent too wide."""
 
     def sample(self, key, sample_shape=()):
-        return 1.1 * super().sample(key, sample_shape)
+        return 1.035 * super().sample(key, sample_shape)
 
 
 @pytest.mark.float64_only(reason="uses the float64 check_distribution reference bounds")
 @pytest.mark.parametrize(
-    ("law", "match"), [(Open, "off support"), (Loud, "d cdf"), (Wide, "KS distance")]
+    ("law", "match", "count"),
+    [
+        (Open, "off support", QUANTILE_DRAWS),
+        (Loud, "d cdf", QUANTILE_DRAWS),
+        (Wide, "KS distance", N_DRAWS),
+    ],
 )
-def test_the_check_refuses_a_law_that_disagrees_with_itself(law, match):
+def test_the_check_refuses_a_law_that_disagrees_with_itself(law, match, count):
     """Fails if check_distribution lets one of its comparisons pass.
 
-    At 20,000 draws a width of 1.1 gives a distance of 0.022, and the limit is 0.019.
+    A width of 1.035 gives a distance of 0.008 to 0.010, and the limit is 0.006.
     """
     with pytest.raises(AssertionError, match=match):
-        check_distribution(law(0.0, 1.0), jax.random.key(0), n_draws=20_000)
+        check_distribution(law(0.0, 1.0), jax.random.key(0), n_draws=count)
 
 
 def test_no_draw_is_the_end_of_an_open_support():
@@ -131,9 +136,15 @@ def test_no_draw_is_the_end_of_an_open_support():
     In 32 bits that is one draw of 8 million. This key has three, and a Rayleigh law
     has no density there.
     """
-    key, shape = jax.random.key(7), (4_000_000,)
-    assert jnp.any(jax.random.uniform(key, shape, jnp.float32) == 0)
-    assert jnp.all(pr.Rayleigh(jnp.float32(0.3)).sample(key, shape) > 0)
+    shape = (4_000_000,)
+
+    @jax.jit
+    def least(key):
+        units = jax.random.uniform(key, shape, jnp.float32)
+        return units.min(), pr.Rayleigh(jnp.float32(0.3)).sample(key, shape).min()
+
+    unit, draw = least(jax.random.key(7))
+    assert unit == 0 and draw > 0
 
 
 def test_event_mixture_draws_follow_a_projection(dists):
@@ -325,8 +336,8 @@ INVALID = {
     "truncated_beta": (lambda m: m.base_dist.concentration1, -0.867),
     "mixture": (lambda m: m.component_distribution.scale, [0.5, -1.0, 2.0]),
     "multivariate_normal": (lambda m: m.scale_tril, -np.array(CHOLESKY)),
-    # A covariance in place of its root.
-    "multivariate_normal, full": (lambda m: m.scale_tril, np.eye(3) + 0.1),
+    # An entry just above the diagonal, as in a covariance or a transposed root.
+    "multivariate_normal, full": (lambda m: m.scale_tril, np.eye(3) + np.eye(3, k=1)),
     "event_mixture": (lambda m: m.mixing_logits, [-np.inf, -np.inf]),
 }
 
