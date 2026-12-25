@@ -180,18 +180,25 @@ def test_few_and_many_counts_against_draws():
 def test_heaps_of_whole_counts():
     """Fails if a sum in narrow heaps is given wrong, and not as NaN.
 
-    Half an electron with a read noise of 0.2 e, against the sum over all counts of
-    Poisson. 64 nodes do not resolve it, and more of them do.
+    Half an electron with a read noise of 0.2 e, and 45 with 0.3 e, against the sum over
+    all counts of Poisson. 64 nodes do not resolve them, and more of them do. Of the
+    second the integrand comes back after a turn of all counts, far from its middle: an
+    integral that ends before is 2 percent off with any number of nodes.
     """
-    law = pr.WeightedCounts([1.0], [0.5], [0.2])
-    values = np.array([-0.4, 0.5, 1.4, 4.1])
-    counts = np.arange(60)
-    each = stats.poisson.logpmf(counts, 0.5)
-    known = special.logsumexp(
-        each + special.log_ndtr((counts - values[:, None]) / 0.2), axis=1
-    )
-    np.testing.assert_allclose(law.log_chance_above(values, 512), known, rtol=1e-10)
-    assert np.isnan(law.log_chance_above(values[1:])).any()
+    few, many = np.array([-0.4, 0.5, 1.4, 4.1]), np.array([30.5, 45.5, 60.4, 90.0])
+    counts = np.arange(400)
+    for mean_e, read_e, nodes, rtol, values in (
+        (0.5, 0.2, 512, 1e-10, few),
+        (45.0, 0.3, 1024, 2e-4, many),
+    ):
+        law = pr.WeightedCounts([1.0], [mean_e], [read_e])
+        each = stats.poisson.logpmf(counts, mean_e)
+        known = special.logsumexp(
+            each + special.log_ndtr((counts - values[:, None]) / read_e), axis=1
+        )
+        said = law.log_chance_above(values, nodes)
+        np.testing.assert_allclose(np.expm1(said - known), 0, atol=rtol)
+        assert np.isnan(law.log_chance_above(values[1:])).any()
 
 
 def test_few_kinds_of_counts_stand_for_many():

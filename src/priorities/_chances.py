@@ -35,6 +35,8 @@ _NEAREST = 1e-8  # tol: algorithm, least distance of the path from zero, in 1 / 
 _APART = 1e-3  # tol: algorithm, between two halves of the nodes; the error is less
 _LEAN = 0.1  # tol: algorithm, least bend of a path that has to go around a pole
 _THIN = 4.0  # tol: algorithm, log of how much the nodes of a straight path thin out
+_RETURNS = 40  # tol: algorithm, places at which counts are looked for once more
+_LOST = 1e-4  # tol: algorithm, share of the integral that may be left out there
 _ALMOST_NORMAL = 0.05  # tol: algorithm, square over linear part of a mode
 
 
@@ -48,6 +50,8 @@ class _Road(NamedTuple):
         stiff: One over the farthest that the path may leave the straight line.
         least: No value lies below this one.
         most: No value lies above this one.
+        again: Way off the axis after which the integrand of counts comes back, since
+            whole counts turn round together there. Infinity for a law without counts.
     """
 
     low: Array
@@ -56,6 +60,7 @@ class _Road(NamedTuple):
     stiff: Array
     least: Array
     most: Array
+    again: Array
 
 
 class AbstractSum(AbstractLaw):
@@ -170,7 +175,7 @@ class AbstractSum(AbstractLaw):
         even, odd = jnp.sum(values[::2], axis=0), jnp.sum(values[1::2], axis=0)
         # Either half of the nodes is a rule by itself, of twice the step.
         total = even + odd
-        resolved = jnp.abs(even - odd) <= _APART * total
+        resolved = path.whole & (jnp.abs(even - odd) <= _APART * total)
         log_total = top + jnp.log(jnp.where(resolved, total, 1.0) / jnp.pi)
         log_total = log_total - jnp.log(width) * density
         known = resolved & ~jnp.isnan(value)
@@ -178,10 +183,14 @@ class AbstractSum(AbstractLaw):
 
 
 class _Path(NamedTuple):
-    """Nodes on the upper half of a path, first axis, and the steps between them."""
+    """Nodes on the upper half of a path, first axis, and the steps between them.
+
+    ``whole`` says whether they are close enough where the integrand comes back.
+    """
 
     s: Array
     ds: Array
+    whole: Array
 
     @classmethod
     def lay(cls, law, x, side, width, road, nodes, density) -> Self:
@@ -224,8 +233,16 @@ class _Path(NamedTuple):
         ones = (1,) * x.ndim
         tries = size * jnp.geomspace(1.0, 1e6, 40, dtype=x.dtype).reshape(-1, *ones)
         nothing = jnp.log(jnp.finfo(x.dtype).eps) - 4
-        alive = fall(tries) - fall(jnp.zeros_like(x)) > nothing
+        top = fall(jnp.zeros_like(x))
+        alive = fall(tries) - top > nothing
         far = 1.45 * jnp.max(jnp.where(alive, tries, size), axis=0)
+        # Whole counts bring all of it back after each turn, in a peak as wide as the
+        # first one, which the places above can step over.
+        round_ = jnp.arange(1, _RETURNS + 1, dtype=x.dtype).reshape(-1, *ones)
+        returns = round_ * jnp.where(jnp.isfinite(road.again), road.again * width, 0.0)
+        share = jnp.where(returns > 0, jnp.exp(fall(returns) - top), 0.0)
+        back = share > _LOST
+        far = jnp.maximum(far, 1.2 * jnp.max(jnp.where(back, returns, 0.0), axis=0))
         # The nodes lie closest at the saddle point. Around a pole the integrand fades
         # as a power, and they thin out all the way. That of counts can come back.
         last = jnp.arcsinh(far / size)
@@ -235,7 +252,11 @@ class _Path(NamedTuple):
         u = step * jnp.arange(nodes + 1, dtype=x.dtype).reshape(-1, *ones)
         s, turn = at(unit * jnp.sinh(u))
         ds = turn * unit * jnp.cosh(u) * step
-        return cls(s, ds.at[0].multiply(0.5))
+        # What nodes so far apart lose of a normal peak of that size.
+        apart = step * jnp.hypot(unit, returns)
+        lost = 2 * share * jnp.exp(-2 * (jnp.pi * size / apart) ** 2)
+        whole = jnp.max(jnp.where(back, lost, 0.0), axis=0) < _LOST
+        return cls(s, ds.at[0].multiply(0.5), whole)
 
 
 def _crossing(slope, x, side, end, pole):
@@ -374,6 +395,7 @@ class QuadraticLight(AbstractSum):
             stiff=jnp.sqrt(jnp.sum(jnp.where(normal, self.linear, 0.0) ** 2, axis=-1)),
             least=jnp.where((down < 0) | open_ended, -inf, edge),
             most=jnp.where((up > 0) | open_ended, inf, edge),
+            again=jnp.full_like(up, inf),
         )
 
     def sample(self, key: Array) -> Array:
@@ -450,7 +472,11 @@ class WeightedCounts(AbstractSum):
         largest = jnp.max(jnp.where(self.mean_e > 0, jnp.abs(self.weights), 0.0), -1)
         inf = jnp.full_like(largest, jnp.inf)
         stiff = largest + jnp.sqrt(self._read_variance())
-        return _Road(-inf, inf, self.offset, stiff, -inf, inf)
+        # The weight that most of the scatter comes from says when they come back.
+        main = jnp.argmax(self.mean_e * self.weights**2, axis=-1, keepdims=True)
+        main = jnp.abs(jnp.take_along_axis(self.weights, main, axis=-1))[..., 0]
+        again = jnp.where(main > 0, 2 * jnp.pi / jnp.where(main > 0, main, 1.0), inf)
+        return _Road(-inf, inf, self.offset, stiff, -inf, inf, again)
 
     def sample(self, key: Array) -> Array:
         """Draw the sum once for each law of the batch.
@@ -546,7 +572,7 @@ class IndependentSum(AbstractSum):
 
     def _road(self):
         roads = [part._road() for part in self.parts]
-        low, high, center, stiff, least, most = zip(*roads, strict=True)
+        low, high, center, stiff, least, most, again = zip(*roads, strict=True)
         return _Road(
             jnp.max(jnp.stack(jnp.broadcast_arrays(*low)), axis=0),
             jnp.min(jnp.stack(jnp.broadcast_arrays(*high)), axis=0),
@@ -554,6 +580,7 @@ class IndependentSum(AbstractSum):
             jnp.max(jnp.stack(jnp.broadcast_arrays(*stiff)), axis=0),
             sum(least),
             sum(most),
+            jnp.min(jnp.stack(jnp.broadcast_arrays(*again)), axis=0),
         )
 
     def sample(self, key: Array) -> Array:
