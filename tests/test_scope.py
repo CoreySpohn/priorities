@@ -36,7 +36,17 @@ RECORDS = {
     "MultivariateNormal",
     "Mixture",
 }
-LAWS = {"AbstractLaw", "AbstractDistribution", "Gaussian", "GroupedLaw", "SetLaw"}
+LAWS = {
+    "AbstractDistribution",
+    "AbstractLaw",
+    "AbstractSum",
+    "Gaussian",
+    "GroupedLaw",
+    "IndependentSum",
+    "QuadraticLight",
+    "SetLaw",
+    "WeightedCounts",
+}
 # What a law is built from or returns.
 PARTS = {
     "Factor",

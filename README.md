@@ -268,6 +268,45 @@ Start the next law from `scored.belief` to add more exposures: two calls equal o
 unknown of each pixel ends with the call, so exposures that share an `image` go in one
 law.
 
+## The chance of a sum
+
+How often does noise alone give as much as was seen? Where the noise is a sum of
+independent parts with known laws, one integral answers that: far in the tail as well as
+in the middle, and with derivatives.
+
+`WeightedCounts` is a weighted sum of Poisson counts with read noise, such as a matched
+filter or an aperture. `QuadraticLight` is the light of normal fields: speckles over a
+still light, or a chi square. `IndependentSum` adds them.
+
+```python
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
+import jax.numpy as jnp
+import priorities as pr
+
+# A filter over nine pixels with 3 electrons and a read noise of 0.5 in each.
+filter = jnp.array([1.0, 2.0, 1.0, 2.0, 4.0, 2.0, 1.0, 2.0, 1.0]) / 6
+noise = pr.WeightedCounts(filter, mean_e=3.0, read_e=0.5)
+seen = noise.mean + 5 * jnp.sqrt(noise.variance)
+chance = jnp.exp(noise.log_chance_above(seen))
+assert 6e-6 < chance < 8e-6  # a normal law says 3e-7
+
+# A speckle with a mean light of 1 over a still light of 2, and read noise on top.
+speckle = pr.QuadraticLight([0.5, 0.5], still=[2.0, 0.0])
+seen_too = pr.IndependentSum((speckle, pr.WeightedCounts([1.0], [0.0], [0.3])))
+assert seen_too.log_chance_above(12.0) > speckle.log_chance_above(12.0)
+```
+
+Counts without any read noise are refused, since their sum has no density. An answer that
+the nodes of the integral do not resolve is NaN, and `nodes=256` asks with more of them:
+that happens for one or two counts in narrow heaps. The chance is that of the parts that
+are stated. It says nothing about light that nobody has stated.
+
+For a map, give the parameters a first axis for the pixels. `condensed(4)` turns a filter
+over many pixels into five parts with nearly the same law.
+
 ## Testing a law
 
 `priorities.testing.check_law(law, key)` checks that a law draws what it scores: over
@@ -330,8 +369,8 @@ code; pin the absolute scale of `log_prob` against one separately.
 ## Scope
 
 The package stays small on purpose. It holds distributions with the three functions
-above, Gaussian beliefs and likelihoods, values that drift, and the law of a set of
-exposures. Samplers, inference, parameter trees, bijector objects and
+above, Gaussian beliefs and likelihoods, values that drift, the chance of a sum, and the
+law of a set of exposures. Samplers, inference, parameter trees, bijector objects and
 domain-specific priors belong to the packages that use it. A test holds the
 distributions to a line budget and the package to `jax`, `equinox` and `hwoutils` as the
 only runtime dependencies.
