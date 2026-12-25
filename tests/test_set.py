@@ -11,10 +11,17 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.status import NONFINITE, is_left_out, is_unknown
-from scipy.stats import multivariate_normal
+from scipy.stats import chi2, multivariate_normal, norm
 from test_gaussian import exact, solve
 
-from priorities import INVALID_VARIANCE, Gaussian, GridNoise, GroupedLaw, SetLaw
+from priorities import (
+    INVALID_VARIANCE,
+    Gaussian,
+    GridNoise,
+    GroupedLaw,
+    SetLaw,
+    chi_square_sd,
+)
 from priorities.testing import check_law, check_shifts
 
 pytestmark = pytest.mark.float64_only(reason="set laws are 64-bit by contract")
@@ -746,3 +753,38 @@ def test_another_mean_is_scored_with_the_factorization_of_the_first():
                 jax.tree.leaves(wanted.solve(stacks)),
                 atol=1e-10,
             )
+
+
+def test_a_misfit_of_five_means_the_same_for_few_data_and_for_many():
+    """Fails if the number says another chance than that of the chi square.
+
+    Exact chances from SciPy. A chi square less its mean over its scatter reads 10.6
+    for five data where the chance is that of a 5, and passes 3 in one good case of 80.
+    """
+    count = np.array([3.0, 5.0, 30.0, 1e3, 5e4])[:, None]
+    true = np.array([-3.0, 0.0, 3.0, 5.0])
+    chi = chi2.isf(norm.sf(true), count)
+    found = np.asarray(chi_square_sd(chi, count, 2 * count))
+    assert np.all(np.abs(found - true) < [0.4, 0.03, 0.04, 0.25])
+    # Another unit of the chi square changes nothing.
+    scaled = chi_square_sd(3 * chi, 3 * count, 18 * count)
+    np.testing.assert_allclose(scaled, found, atol=1e-10)
+
+    # Ten rows of which a fit has taken a share, two by two. Such a pair is a draw of an
+    # exponential law, and the chance of their sum is known.
+    share = np.array([1.0, 0.9, 0.7, 0.3, 0.1])
+    apart = share[:, None] - share + np.eye(5)
+    size = np.prod((share[:, None] / apart)[~np.eye(5, dtype=bool)].reshape(5, 4), 1)
+    for chi in (18.0, 30.0, 40.0):
+        expected = norm.isf(size @ np.exp(-chi / (2 * share)))
+        found = chi_square_sd(chi, 2 * share.sum(), 4 * np.sum(share**2))
+        np.testing.assert_allclose(found, expected, atol=0.15)
+    assert expected > 5
+
+
+def test_a_misfit_that_cannot_be_asked():
+    """Fails if nothing to ask about gives a NaN or spoils a slope, or a NaN is lost."""
+    value, slope = jax.value_and_grad(chi_square_sd, (0, 1, 2))(0.0, 0.0, 0.0)
+    assert value == 0 and slope == (0.0, 0.0, 0.0)
+    assert jnp.isnan(chi_square_sd(4.0, 3.0, jnp.nan))
+    assert jnp.isnan(chi_square_sd(jnp.nan, 3.0, 6.0))

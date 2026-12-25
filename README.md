@@ -260,6 +260,14 @@ A model that does not predict a recorded pixel is refused: the log density is ne
 infinity, and `scored.status` keeps the reason. To score fewer pixels, mark them unknown
 in the status of the data, once and for every trial. The noise variance must be positive.
 
+Whether the data fit is a question to their chi square. `chi_square_sd` says how rare one is,
+in standard deviations of a normal number, from what it is expected to be and its variance.
+A 5 then means the same for five data as for 50,000:
+
+```python
+assert round(float(pr.chi_square_sd(37.0, 5.0, 10.0)), 1) == 4.7
+```
+
 `GroupedLaw` scores several `SetLaw` over one belief: two cameras, or two stars in turn.
 Each group keeps its own grid, noise and unknown per pixel, and the groups share the
 unknowns of the belief alone.
