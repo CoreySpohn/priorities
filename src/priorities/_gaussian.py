@@ -231,6 +231,11 @@ class Gaussian(AbstractLaw):
         Returns:
             The log density, and negative infinity off the support.
         """
+        if jnp.shape(value) != self.mean.shape:
+            raise ValueError(
+                f"expected one value for each of {self.names}, got shape "
+                f"{jnp.shape(value)}"
+            )
         root = self.select(self.names).root
         scale = _peak(root.T)
         rows = root / scale[:, None]
