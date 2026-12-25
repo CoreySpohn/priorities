@@ -131,9 +131,9 @@ def check_distribution(
     Args:
         dist: The distribution to check, with an empty batch shape.
         key: PRNG key for the draws.
-        n_draws: Number of draws. A deviation of 5 percent in a scale needs
-            200,000 draws to be rejected; fewer suffice when ``sample`` is the
-            quantile of uniforms.
+        n_draws: Number of draws. A scale of a normal law that is wrong by 5 percent
+            moves the distance by 0.012, twice the limit for 200,000 draws. Fewer
+            suffice when ``sample`` is the quantile of uniforms.
         rtol: Relative tolerance of the derivative and normalization checks.
         unit_rtol: Relative tolerance of the unit round trip.
 

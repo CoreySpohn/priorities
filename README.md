@@ -364,7 +364,7 @@ import priorities as pr
 
 
 def kipping_eccentricity():
-    """Short-period eccentricity distribution of Kipping (2013)."""
+    """Eccentricity distribution of Kipping (2013), for planets of every period."""
     return pr.Beta(0.867, 3.03)
 
 
