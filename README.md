@@ -394,7 +394,8 @@ pip install priorities
 A real detector links its pixels. Part of the charge of a pixel is read in its neighbors,
 which is the `kernel` of `GridNoise`. Whole rows and columns share an offset in every
 read, which `ReadOffsets` holds together with one that alternates from column to column
-and, with `level`, one that the whole frame shares.
+and, with `level`, one that the whole frame shares. With `part`, short stretches of a
+row have offsets of their own too, because slow noise of the amplifier changes along it.
 Leaving out either makes errors look too small.
 
 ```python
@@ -450,4 +451,5 @@ assert scored.error < 1e-6
   With a kernel, one that is hundreds of times wider makes the score a small difference of
   large numbers, and it is refused.
 - **Offsets cost memory.** All offsets of the exposures that share an image go into one
-  matrix, `E * I * (ny + nx + 1)` numbers a side for `I` integrations.
+  matrix, `E * I * (ny + nx + 1)` numbers a side for `I` integrations. Parts of rows add
+  `E * I * ny * ceil(nx / part_columns)` to a side.

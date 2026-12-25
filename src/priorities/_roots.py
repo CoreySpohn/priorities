@@ -830,10 +830,39 @@ def _read_offsets(inner, offsets, reach, linked):
 
         return jax.lax.scan(add_some, matrix, jnp.arange(step))[0]
 
+    def add_parts(matrix, start):
+        """Add the columns of the parts of rows, which end where the next one begins."""
+        (ny, nx), size = frame, offsets.part_columns
+        parts = offsets.parts(nx)
+        # So many rows and parts on, one more of them does not reach the same pixels.
+        steps = 2 * reach[0] + 1, 1 - (-2 * reach[1] // size)
+        y, x = jnp.arange(ny), jnp.arange(nx)
+
+        @jax.checkpoint
+        def add_some(matrix, first):
+            rows = first[0] + steps[0] * jnp.arange(-(-ny // steps[0]))
+            each = first[1] + steps[1] * jnp.arange(-(-parts // steps[1]))
+            rows, each = (a.ravel() for a in jnp.meshgrid(rows, each, indexing="ij"))
+            real = (rows < ny) & (each < parts)
+            low, high = each * size - reach[1], (each + 1) * size + reach[1]
+            windows = (
+                (jnp.abs(y - rows[:, None]) <= reach[0]) & real[:, None],
+                (x >= low[:, None]) & (x < high[:, None]) & real[:, None],
+            )
+            at = start + jnp.where(real, rows * parts + each, 0)
+            pattern = jnp.zeros(length).at[at].max(real * 1.0)
+            return add(matrix, pattern, [w * 1.0 for w in windows], at), None
+
+        firsts = [(a, b) for a in range(steps[0]) for b in range(steps[1])]
+        return jax.lax.scan(add_some, matrix, jnp.array(firsts))[0]
+
     matrix = jnp.zeros((groups, sets, length, sets, length))
     matrix = add_lines(add_lines(matrix, 0), 1)
     # The offsets that the whole frame sees: the alternating one, and then the level.
-    for at in range(sum(frame), length):
+    whole_frame = sum(frame) + 1 + (offsets.level is not None)
+    for at in range(sum(frame), whole_frame):
         whole = jnp.zeros(length).at[at].set(1.0)
         matrix = add(matrix, whole, (), jnp.array([at]))
+    if offsets.part is not None:
+        matrix = add_parts(matrix, whole_frame)
     return matrix.reshape(groups, sets * length, sets * length)

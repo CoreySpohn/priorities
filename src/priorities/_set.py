@@ -52,8 +52,10 @@ class ReadOffsets(eqx.Module):
 
     In every integration each row has one offset, each column has one, and one more
     alternates in sign from column to column, positive at column 0. With ``level`` one
-    more is the same in every pixel. All are independent and normal, with mean zero.
-    Rows are along the last axis of an image.
+    more is the same in every pixel. With ``part`` each stretch of ``part_columns``
+    pixels of a row has one of its own too, so that near pixels of a row share more than
+    far ones, as slow noise of the amplifier makes them. All are independent and normal,
+    with mean zero. Rows are along the last axis of an image.
 
     What a score costs grows as the square of the number of integrations. Integrations
     that enter every pixel with the same weights need only one set of offsets, with the
@@ -75,6 +77,9 @@ class ReadOffsets(eqx.Module):
             ``(E, I, ny, nx)``. None if an exposure is a single integration.
         level: Standard deviation of the offset that all pixels of an integration
             share, shape ``(E,)``. None for no such offset, which costs less.
+        part: Standard deviation of the offset of a part of a row, shape ``(E,)``. None
+            for no such offset, which costs much less.
+        part_columns: Pixels in a part. The last one of a row may be shorter.
     """
 
     row: Array = eqx.field(converter=as_float_leaf)
@@ -82,10 +87,21 @@ class ReadOffsets(eqx.Module):
     alternating: Array = eqx.field(converter=as_float_leaf)
     weights: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
     level: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
+    part: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
+    part_columns: int = eqx.field(default=16, static=True)
+
+    def __check_init__(self):
+        if self.part_columns < 1:
+            raise ValueError(f"a part needs a pixel, got {self.part_columns}")
 
     def count(self, frame: tuple[int, int]) -> int:
         """Return the number of offsets of one integration of a frame ``(ny, nx)``."""
-        return sum(frame) + 1 + (self.level is not None)
+        parts = frame[0] * self.parts(frame[1])
+        return sum(frame) + 1 + (self.level is not None) + parts
+
+    def parts(self, nx: int) -> int:
+        """Return how many parts with offsets of their own a row of pixels has."""
+        return 0 if self.part is None else -(-nx // self.part_columns)
 
     @property
     def integrations(self) -> int:
@@ -98,7 +114,8 @@ class ReadOffsets(eqx.Module):
         Args:
             values: Values, shape ``(E, I * count(frame), n)`` or any other that has
                 the same order. Each integration has its rows, then its columns, then
-                the alternating one, then the level if there is one.
+                the alternating one, then the level if there is one, then the parts of
+                the first row, of the second, and so on.
             frame: Shape ``(ny, nx)`` of an exposure.
 
         Returns:
@@ -108,18 +125,23 @@ class ReadOffsets(eqx.Module):
         values = values.reshape(
             len(self.row), self.integrations, self.count(frame), values.shape[-1]
         )
-        rows, columns, alternating, level = jnp.split(
-            values, [ny, ny + nx, ny + nx + 1], axis=2
-        )
+        lines = ny + nx + 1
+        ends = [ny, ny + nx, lines, lines + (self.level is not None)]
+        rows, columns, alternating, level, parts = jnp.split(values, ends, axis=2)
         along = _times(self.row, rows)
         across = _times(self.column, columns)
         across = across + _times(self.alternating, alternating) * _signs(nx)[:, None]
         if self.level is not None:
             across = across + _times(self.level, level)
+        along = along[:, :, :, None]
+        if self.part is not None:
+            each = parts.reshape(*parts.shape[:2], ny, self.parts(nx), parts.shape[-1])
+            each = each[:, :, :, jnp.arange(nx) // self.part_columns]
+            along = along + _times(self.part, each)
         if self.weights is None:
-            return along[:, 0, :, None] + across[:, 0, None]
+            return along[:, 0] + across[:, 0, None]
         weights = self.weights[..., None]
-        return jnp.sum(weights * (along[:, :, :, None] + across[:, :, None]), axis=1)
+        return jnp.sum(weights * (along + across[:, :, None]), axis=1)
 
     def collect(
         self, images: Array, rows: Array | None = None, columns: Array | None = None
@@ -151,13 +173,25 @@ class ReadOffsets(eqx.Module):
         if self.level is not None:
             level = jnp.einsum("eixnm->einm", across)[:, :, None]
             parts.append(_times(self.level, level))
+        if self.part is not None:
+            nx, count = columns.shape[1], self.parts(columns.shape[1])
+            inside = jnp.arange(nx)[:, None] // self.part_columns == jnp.arange(count)
+            each = jnp.einsum(
+                "eiyxn,xp,mx,my->eiypnm", split, inside * 1.0, columns, rows
+            )
+            each = each.reshape(
+                *along.shape[:2], along.shape[2] * count, *along.shape[3:]
+            )
+            parts.append(_times(self.part, each))
         return jnp.concatenate(parts, axis=2)
 
     @property
     def variance(self) -> Array:
         """Variance of an offset in each exposure, before the weights, ``(E,)``."""
         total = self.row**2 + self.column**2 + self.alternating**2
-        return total if self.level is None else total + self.level**2
+        if self.level is not None:
+            total = total + self.level**2
+        return total if self.part is None else total + self.part**2
 
 
 def _times(widths, values):
@@ -350,7 +384,7 @@ class SetLaw(AbstractLaw):
             raise ValueError(f"response must be {shape} + (K,): {self.response.shape}")
         offsets = self.noise.offsets
         if offsets is not None:
-            for name in ("row", "column", "alternating", "level"):
+            for name in ("row", "column", "alternating", "level", "part"):
                 widths = getattr(offsets, name)
                 if widths is not None and widths.shape != shape[:1]:
                     raise ValueError(f"offsets.{name} needs one width per exposure")
