@@ -60,8 +60,13 @@ class TruncatedDistribution(AbstractDistribution):
 
     Which sides are cut is static: a side left as ``None`` is not cut and adds
     no leaf, so the uncut distribution keeps its own gradients and its own draw. The
-    support is closed at a finite cut. Cuts far in a tail lose precision,
-    because the normalizer is a difference of distribution-function values.
+    support is closed at a finite cut.
+
+    **A cut far out in the upper tail is refused.** The chance between the cuts is a
+    difference of two chances to lie below. Where less than the root of the rounding
+    error of the chance below is left, half of the digits are gone. For a normal law
+    that is a lower cut 5.5 widths above the mean, in 32 bits 3.4. Turn the sign of the
+    value around: the lower tail keeps its digits.
 
     A truncated ``Beta`` is not differentiable in the Beta shapes (see
     ``Beta``). Taking a gradient with respect to a pytree that holds one
@@ -111,7 +116,8 @@ class TruncatedDistribution(AbstractDistribution):
         low, high = self.base_dist.support()
         low = low if self.low is None else jnp.maximum(low, self.low)
         high = high if self.high is None else jnp.minimum(high, self.high)
-        valid = self._mass()[1] > 0
+        below, mass = self._mass()
+        valid = mass > jnp.finfo(own_dtype(self)).eps ** 0.5 * below
         low, high = (_mask_fill(valid, bound, jnp.nan) for bound in (low, high))
         return tuple(jnp.broadcast_arrays(low, high))
 

@@ -333,6 +333,8 @@ INVALID = {
     "beta": (lambda m: m.concentration1, -0.867),
     "truncated_normal": (lambda m: m.low, 3.0),
     "truncated_upper": (lambda m: m.base_dist.scale, -1.3),
+    # The cuts lie 7 widths up and more. One minus the chance below them has 4 digits.
+    "truncated_normal, far": (lambda m: m.base_dist.loc, -10.1),
     "truncated_beta": (lambda m: m.base_dist.concentration1, -0.867),
     "mixture": (lambda m: m.component_distribution.scale, [0.5, -1.0, 2.0]),
     "multivariate_normal": (lambda m: m.scale_tril, -np.array(CHOLESKY)),
