@@ -104,7 +104,7 @@ def test_runtime_dependencies_are_jax_equinox_and_hwoutils():
                     needs_hwoutils.add(path.name)
     third_party = imported - set(sys.stdlib_module_names) - {"priorities"}
     assert third_party == {"jax", "equinox", "hwoutils"}
-    without = {"__init__.py", "_law.py", "_roots.py", "_transform.py", "_windows.py"}
+    without = {"__init__.py", "_law.py", "_transform.py", "_windows.py"}
     assert needs_hwoutils == {path.name for path in SOURCES} - without
 
 

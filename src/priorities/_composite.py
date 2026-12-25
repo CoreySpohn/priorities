@@ -5,6 +5,7 @@ from typing import ClassVar
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from hwoutils.constants import log_sqrt_2pi
 from hwoutils.leaves import as_float_leaf, optional
 from jax import Array
 from jax.scipy.linalg import solve_triangular
@@ -19,9 +20,8 @@ from priorities._distribution import (
     is_valid,
     own_dtype,
     quantile,
-    unit_draws,
+    sample_by_quantile,
 )
-from priorities._records import _LOG_SQRT_2PI
 
 _BOUNDS = {
     (False, False): "real",
@@ -129,8 +129,7 @@ class TruncatedDistribution(AbstractDistribution):
         out = self.base_dist.log_prob(value) - jnp.log(self._mass()[1])
         return finish(self, out, value, (value >= low) & (value <= high), -jnp.inf)
 
-    def sample(self, key, sample_shape=()):
-        return self.icdf(unit_draws(self, key, sample_shape))
+    sample = sample_by_quantile
 
     def cdf(self, value):
         """Evaluate the cumulative probability conditional on the cuts.
@@ -236,7 +235,7 @@ class MultivariateNormal(AbstractDistribution):
         self, value = at_one_precision(self, value)
         z = self._whiten(value)
         log_det = jnp.sum(jnp.log(self._diagonal()), -1)
-        out = -0.5 * jnp.sum(z**2, -1) - log_det - z.shape[-1] * _LOG_SQRT_2PI
+        out = -0.5 * jnp.sum(z**2, -1) - log_det - z.shape[-1] * log_sqrt_2pi
         status = self._status(out, value)
         return jnp.where(status == 0, out, status)
 

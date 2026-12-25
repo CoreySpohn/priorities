@@ -30,11 +30,10 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from equinox import AbstractVar
+from hwoutils.constants import log_sqrt_2pi
 from jax import Array
 from jax.lax import stop_gradient
 from jax.scipy.linalg import block_diag, cho_solve, solve_triangular
-
-from priorities._records import _LOG_SQRT_2PI
 
 # How far a chain looks back, in units of the reach of the kernel.
 _LOOK_BACK = 3
@@ -173,14 +172,19 @@ def _pad(images, margins):
     return jnp.pad(images, (*leading, *((m, m) for m in margins), (0, 0)))
 
 
-def _flatten(images):
-    """Return a matrix with one column per image ``(..., n)``, even for none."""
-    return images.reshape(math.prod(images.shape[:-1]), images.shape[-1])
+def in_rows(stacks):
+    """Return stacks of images ``(..., n)`` as one matrix, a row per pixel."""
+    flat = [x.reshape(math.prod(x.shape[:-1]), x.shape[-1]) for x in stacks]
+    return jnp.concatenate(flat)
 
 
-def _stack(*parts):
-    """Put whitened parts below each other, as one image that is a single column."""
-    return jnp.concatenate([_flatten(part) for part in parts])[None, :, None]
+def _whiten_rest(root, x, values):
+    """Whiten what the best values do not explain, and put minus these values below.
+
+    The result is one image that is a single column.
+    """
+    rest = root.inner.whiten(root.keep(x) - root._light(values))
+    return in_rows((rest, -values))[None, :, None]
 
 
 @partial(jax.jit, static_argnames=("lags", "frame"))
@@ -269,7 +273,7 @@ class _PixelRoot(eqx.Module):
         self.good, self.scale = good, scale
         self.columns, self.shrinks = tuple(columns), tuple(shrinks)
         self.count = count
-        self.constant = -volume - count * _LOG_SQRT_2PI
+        self.constant = -volume - count * log_sqrt_2pi
         self.error = jnp.zeros_like(volume)
 
     @property
@@ -369,7 +373,7 @@ class _CoupledRoot(_AbstractRoot):
 
         reach = tuple(size // 2 for size in noise.kernel.shape)
         self.chain = _Chain(matrix, good.shape, reach, 2, solves=False)
-        self.constant = -self.chain.volume - jnp.sum(good) * _LOG_SQRT_2PI
+        self.constant = -self.chain.volume - jnp.sum(good) * log_sqrt_2pi
         self.error = self.chain.error
 
     def covary(self, x):
@@ -433,8 +437,7 @@ class _ImageRoot(_AbstractRoot):
 
     def whiten(self, x):
         values = self.chain.solve(self._light_transposed(self.inner.solve(x)))
-        rest = self.inner.whiten(self.keep(x) - self._light(values))
-        return _stack(rest, -values)
+        return _whiten_rest(self, x, values)
 
     def whiten_transposed(self, y):
         count, n = self.good.size, y.shape[-1]
@@ -645,8 +648,7 @@ class _DenseRoot(_AbstractRoot):
 
     def whiten(self, x):
         values = self._best(self.inner.solve(x))
-        rest = self.inner.whiten(self.keep(x) - self._light(values))
-        return _stack(rest, -values)
+        return _whiten_rest(self, x, values)
 
     def whiten_transposed(self, y):
         groups, size, _ = self.factor.shape
