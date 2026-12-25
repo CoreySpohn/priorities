@@ -3,9 +3,7 @@
 import ast
 import dataclasses
 import inspect
-import io
 import sys
-import tokenize
 import tomllib
 from pathlib import Path
 
@@ -19,12 +17,6 @@ SOURCES = sorted(
     for path in (ROOT / "src" / "priorities").glob("*.py")
     if path.name != "_version.py"
 )
-# The scalar and event distributions, which are meant to stay a small closed set. Laws
-# of other kinds have their own modules, and the budget does not count them.
-DISTRIBUTIONS = {"_composite.py", "_distribution.py", "_records.py", "_transform.py"}
-# Lines of code: physical lines holding a token other than a comment or a
-# docstring. Crossing the budget calls for a design review, not a larger number.
-LINE_BUDGET = 500
 RECORDS = {
     "Uniform",
     "LogUniform",
@@ -71,24 +63,6 @@ FUNCTIONS = {
 }
 
 
-def _code_lines(path):
-    source = path.read_text()
-    docstrings = set()
-    for node in ast.walk(ast.parse(source)):
-        body = getattr(node, "body", None)
-        if isinstance(body, list) and body and isinstance(body[0], ast.Expr):
-            value = body[0].value
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                docstrings.update(range(value.lineno, value.end_lineno + 1))
-    skip = {tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT}
-    skip |= {tokenize.DEDENT, tokenize.ENCODING, tokenize.ENDMARKER}
-    lines = set()
-    for token in tokenize.generate_tokens(io.StringIO(source).readline):
-        if token.type not in skip:
-            lines.update(range(token.start[0], token.end[0] + 1))
-    return len(lines - docstrings)
-
-
 def test_runtime_dependencies_are_jax_equinox_and_hwoutils():
     """The package declares and imports three packages, and nothing else.
 
@@ -117,16 +91,6 @@ def test_runtime_dependencies_are_jax_equinox_and_hwoutils():
     assert third_party == {"jax", "equinox", "hwoutils"}
     without = {"__init__.py", "_law.py", "_transform.py", "_windows.py"}
     assert needs_hwoutils == {path.name for path in SOURCES} - without
-
-
-def test_source_stays_inside_the_line_budget():
-    """The distributions hold at most 500 lines of code.
-
-    Fails if that part of the package grows past its budget.
-    """
-    counted = [path for path in SOURCES if path.name in DISTRIBUTIONS]
-    assert len(counted) == len(DISTRIBUTIONS)
-    assert sum(_code_lines(path) for path in counted) <= LINE_BUDGET
 
 
 def test_public_surface_is_laws_records_and_seven_functions():

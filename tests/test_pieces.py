@@ -169,6 +169,11 @@ def test_modes_with_a_push_in_common():
     draws = law.sample(jax.random.key(0), np.arange(5.0))
     assert_allclose(draws[:, 1], 2 * draws[:, 0], atol=1e-5)
     assert_array_equal(draws[:, 2], 0.0)
+
+    # Known numbers are checked while a function is compiled too, also right ones.
+    known = jnp.array([[4.0, 1.0], [1.0, 9.0]])
+    law = eqx.filter_jit(lambda: Process.from_covariance(("a", "b"), known, 1.0))()
+    assert_allclose(law.covariance([0.0])[0, :, 0], known, rtol=1e-13)
     for wrong in ([[4.0, 1.0], [0.5, 9.0]], [[1.0, 2.0], [2.0, 1.0]], [[0, 1.0]] * 2):
         with pytest.raises(ValueError, match="semidefinite"):
             Process.from_covariance(("a", "b"), wrong, 1.0)

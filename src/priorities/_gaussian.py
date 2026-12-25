@@ -141,13 +141,16 @@ def _covariance_of(names, covariance):
             f"{len(names)} names need a covariance of that size, got {matrix.shape}"
         )
     if is_concrete(matrix) and matrix.size:
-        sigma = safe_sqrt(jnp.diag(matrix))
-        scale = jnp.where(sigma > 0, sigma, 1.0)
-        even = matrix / jnp.outer(scale, scale)
-        slack = 10 * len(names) * jnp.finfo(even.dtype).eps
-        uneven = jnp.max(jnp.abs(even - even.T))
-        tied = jnp.any((sigma == 0)[:, None] & (matrix != 0))
-        if tied or not (uneven <= slack and linalg.eigvalsh(even)[0] >= -slack):
+        # Known numbers are worked out now, also while a function is being compiled.
+        with jax.ensure_compile_time_eval():
+            sigma = safe_sqrt(jnp.diag(matrix))
+            scale = jnp.where(sigma > 0, sigma, 1.0)
+            even = matrix / jnp.outer(scale, scale)
+            slack = 10 * len(names) * jnp.finfo(even.dtype).eps
+            uneven = jnp.max(jnp.abs(even - even.T))
+            tied = jnp.any((sigma == 0)[:, None] & (matrix != 0))
+            bad = tied or not (uneven <= slack and linalg.eigvalsh(even)[0] >= -slack)
+        if bad:
             raise ValueError(
                 "covariance has to be finite, symmetric and positive semidefinite"
             )
