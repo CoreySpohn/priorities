@@ -320,3 +320,16 @@ def test_what_does_not_fit_is_refused():
         Patterns(size, loads=jnp.ones((3, 1)))
     with pytest.raises(ValueError, match="cannot be left out where neighboring"):
         build(make("free kernel"), "free kernel")
+
+
+def test_zero_load_has_zero_variance_slope():
+    """Fails if an unused pattern gives a NaN variance derivative after coupling.
+
+    One unit pixel with unit gain has variance load squared, plus fixed noise.
+    """
+
+    def variance(load):
+        image = Patterns(jnp.ones((1, 1, 1)), load.reshape(1, 1))
+        return next(image.alike((1, 1)))[1].sum()
+
+    assert jax.grad(variance)(jnp.array(0.0)) == 0.0

@@ -214,12 +214,14 @@ class Patterns(eqx.Module):
             A step ``(dy, dx)``, and the covariance ``(E, ny, nx)`` of each pixel with
             the one that lies so far before it.
         """
-        load = 1.0 if self.loads is None else jnp.sum(self.loads**2, axis=1)
-        size = self.size * jnp.sqrt(load * jnp.ones(len(self.size)))[:, None, None]
+        power = 1.0
+        if self.loads is not None:
+            power = jnp.sum(self.loads**2, axis=1)[:, None, None]
+        size = self.size
         ky, kx = (1, 1) if self.grain is None else reach
         grain = None if self.grain is None else self.grain.on(size.shape[1:])
         for step in product(range(1 - ky, ky), range(1 - kx, kx)):
-            both = size * moved(size, step)
+            both = power * size * moved(size, step)
             if grain is not None:
                 both = both * grain.alike(step)
             yield step, both
