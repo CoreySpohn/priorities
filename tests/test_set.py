@@ -582,11 +582,17 @@ def test_shapes_are_checked():
 
 
 def _two_groups():
-    """Two cases that read the same four unknowns, one with lost pixels."""
+    """Two cases that read the same four unknowns, one with lost pixels.
+
+    The belief of each group by itself is another one, which nothing may read.
+    """
     first, second = CASES["plain"], dict(CASES["bad pixels"])
     second["belief"], second["root"] = first["belief"], first["root"]
     laws = [build(first), build(second)]
-    return (first, second), GroupedLaw(laws, laws[0].belief)
+    belief = laws[0].belief
+    own = Gaussian(belief.names, belief.mean + 1, 2 * belief.root)
+    laws = [eqx.tree_at(lambda law: law.belief, law, own) for law in laws]
+    return (first, second), GroupedLaw(laws, belief)
 
 
 def test_groups_share_their_unknowns_and_nothing_else():

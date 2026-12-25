@@ -257,7 +257,9 @@ def test_the_stated_error_covers_the_true_one():
     """The error is stated one to five times too large, or the score is refused.
 
     Even light and offsets wider than the noise add up the links that are left out along
-    whole lines, which makes the error a first order one.
+    whole lines, which makes the error a first order one. Without them it is that of
+    the chain alone. Under a wide image a pixel that is lost in every exposure needs the
+    refinement of the solve.
 
     Fails if the error of the volume is not estimated for unknowns of many pixels, or if
     a strong coupling is scored as if it were exact.
@@ -265,13 +267,23 @@ def test_the_stated_error_covers_the_true_one():
     even = {key: np.full(3, 10.0) for key in ("row", "column")}
     even["before"] = np.ones((3, 10, 10))
     even["after"] = np.full(SHAPE, 0.01)
-    cases = [make(share=share) | even for share in (0.01, 0.04, 0.1)]
+    cases = [make(share=share) | even for share in (0.01, 0.04, 0.07)]
     results = score(cases, "kernel offsets unknowns")
-    for case, (found, error, _) in zip(cases[:2], results[:2], strict=True):
-        true = abs(found[0] - dense_log_prob(case, "kernel offsets unknowns").real)
-        assert true < error < 5 * true
-    found, error, status = results[2]
-    assert error > 0.01 and found[0] == -np.inf and status == INACCURATE
+    found, error, status = results.pop()
+    assert 0.01 < error < 0.02 and found[0] == -np.inf and status == INACCURATE
+    groups = [("kernel offsets unknowns", cases[:2], results)]
+    strong = [
+        make(margin=0, integrations=1, share=share) for share in (0.06, 0.08, 0.1)
+    ]
+    lost = make(integrations=1, share=0.01)
+    lost["image"] = 100 * lost["image"]
+    lost["after"][:, 4, 4] = 1e4
+    for terms, cases in (("kernel", strong), ("kernel image unknowns", [lost] * 3)):
+        groups.append((terms, cases, score(cases, terms)))
+    for terms, cases, results in groups:
+        for case, (found, error, _) in zip(cases, results, strict=True):
+            true = abs(found[0] - dense_log_prob(case, terms).real)
+            assert true < error < 5 * true, terms
 
 
 @pytest.mark.medium(reason="one program for second derivatives in 13 arrays")

@@ -110,7 +110,8 @@ def test_knees_of_several_modes():
 
 def test_modes_with_a_push_in_common():
     """Fails if modes that forget at their own pace are as alike as what pushes them, or
-    if the wrong one of two forgets in the time between them.
+    if the wrong one of two forgets in the time between them. Two that never forget stay
+    as alike as they were.
 
     The stored values are those of an earlier program that knew modes without settling
     times: at one instant, and 30 s and -200 s later.
@@ -139,6 +140,8 @@ def test_modes_with_a_push_in_common():
         found = law.covariance([0.0, lag_s])[0, :, 1]
         assert_allclose(found, expected, rtol=1e-13)
     assert_allclose(covariance(law.stationary()), stored[0.0], rtol=1e-13)
+    still = Process.from_covariance(("a", "b", "c"), push, np.inf)
+    assert_allclose(still.covariance([0.0, 1e9])[0, :, 1], push, rtol=1e-13)
 
     # One memory for all, and a covariance that has lost a direction and a mode.
     push = np.outer([1.0, 2.0, 0.0], [1.0, 2.0, 0.0])

@@ -247,7 +247,8 @@ def test_mixture_preserves_jax_categorical_draws(name, high, dists, precision):
         dists: Session distribution fixtures.
         precision: Floating dtype for the lane.
     """
-    dist = dists[name]
+    # In 64 bits the draw is JAX's own. The path of this library is that of 32 bits.
+    dist = jax.tree.map(lambda leaf: leaf.astype(jnp.float32), dists[name])
     count = 20_000
     key = jax.random.key(0)
 

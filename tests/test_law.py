@@ -103,7 +103,8 @@ def test_faulty_parts_are_caught(shift, width, stated, match):
 
     The parameters are the mean and the log width of a normal, with information 1 and
     2. The fault is 10 percent of a width, 10 percent of the width, or 20 percent of
-    the information. Fails if one of the three is not compared with the others.
+    the information. Fails if one of the three is not compared with the others, or if
+    the chance of a false alarm is not shared by the five averages and both signs.
     """
 
     def log_prob(theta, value):
@@ -114,7 +115,7 @@ def test_faulty_parts_are_caught(shift, width, stated, match):
 
     theta, information = jnp.zeros(2), jnp.diag(jnp.array([1.0, 2.0]))
     check_scores(draw, log_prob, theta, information, key=KEY)
-    with pytest.raises(AssertionError, match=match):
+    with pytest.raises(AssertionError, match=f"(?s){match}.*allowed 5.20 of them"):
         check_scores(
             lambda key: draw(key, shift, width),
             log_prob,

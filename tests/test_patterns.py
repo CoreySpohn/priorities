@@ -181,11 +181,12 @@ def test_patterns_are_a_dense_normal_law(terms):
 def test_the_unit_of_a_pattern_of_unknown_size_does_not_count():
     """Another unit of the number that it follows, or another sign, changes nothing.
 
-    Fails if the density holds the volume of the images that are left out.
+    Nor does a third pattern that follows from the two others. Fails if the density
+    holds the volume of the images that are left out, or counts one of them twice.
     """
     terms = "loads grain free"
     case = make(terms)
-    turn = np.array([[3.0, 1e3], [-2.0, 0.5]])
+    turn = np.array([[3.0, 1e3, 0.1], [-2.0, 0.5, 1 / 7]])
     first, second = (
         build({**case, "free": free}, terms).given(case["data"], case["status"])
         for free in (case["free"], case["free"] @ turn)
