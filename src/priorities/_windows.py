@@ -161,16 +161,22 @@ def window_chains(rates, start_s, stop_s):
     start, stop = as_float(start_s), as_float(stop_s)
     a, b, c, d = start[:, None], stop[:, None], start, stop
     begun, ended = jnp.maximum(a, c), jnp.minimum(b, d)
-    opening = jnp.minimum(begun, ended) - jnp.minimum(a, c)
-    middle = jnp.abs(ended - begun)
-    closing = jnp.maximum(b, d) - jnp.maximum(begun, ended)
+    # Differentiate one partition at contact. A zero overlap changes
+    # with the edges just as a positive overlap does.
+    overlap = begun <= ended
+    opening = jnp.where(overlap, begun, ended) - jnp.minimum(a, c)
+    middle = jnp.where(overlap, ended - begun, begun - ended)
+    closing = jnp.maximum(b, d) - jnp.where(overlap, ended, begun)
     # The share of the first window in each piece. An instant lies in one of them.
     instant, early = a == b, a <= c
     length = jnp.where(instant, 1.0, b - a)
-    shared = jnp.where(begun <= ended, middle, 0.0)
-    first = jnp.where(instant, early, early * opening / length)
+    shared = jnp.where(overlap, middle, 0.0)
+    # Keep the derivative of a piece whose length vanishes at a common edge.
+    front = jnp.where(overlap, begun - a, early * opening)
+    back = jnp.where(overlap, b - ended, (b >= d) * closing)
+    first = jnp.where(instant, early, front / length)
     both = jnp.where(instant, ~early & (a < d), shared / length)
-    last = jnp.where(instant, ~early & (a >= d), (b >= d) * closing / length)
+    last = jnp.where(instant, ~early & (a >= d), back / length)
     # The shares of the second window are the same table, read the other way.
     inside, after = both.T, last.T
 

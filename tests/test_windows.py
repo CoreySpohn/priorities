@@ -200,3 +200,23 @@ def test_a_product_can_be_differentiated():
         found = [(value(at + x, edges) - value(at - x, edges)) / 2e-4 for x in steps]
         np.testing.assert_allclose(slopes, found, rtol=1e-6)
         assert jnp.all(jnp.isfinite(along))
+
+
+def test_moving_edges_of_touching_and_nested_windows():
+    """Fails if a shared edge changes the slope of the covariance.
+
+    Moving the start removes its instantaneous contribution from the integral.
+    Allow 64 roundings at the unit scale of the covariance.
+    """
+
+    def cross(start):
+        begin = jnp.array([0.0, start])
+        return forgets(1.0, begin, jnp.array([1.0, 2.0]))[0, 1]
+
+    edge = -np.expm1(-1.0)
+    for start in (0.0, 1.0):
+        value, slope = jax.value_and_grad(cross)(start)
+        expected = (value - edge) / (2.0 - start)
+        np.testing.assert_allclose(
+            slope, expected, atol=64 * np.finfo(float).eps, rtol=0
+        )
