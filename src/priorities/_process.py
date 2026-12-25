@@ -15,6 +15,7 @@ from priorities._gaussian import (
     Gaussian,
     _check_names,
     _compress,
+    _covariance_of,
     _positions,
     _root_of,
 )
@@ -303,24 +304,12 @@ class Process(eqx.Module):
             tau_s: Memory of each mode, or one for all.
             settle_s: Settling times in the same way, or None.
         """
-        names, matrix = tuple(names), as_float_leaf(covariance)
-        if matrix.shape != (len(names),) * 2:
-            raise ValueError(
-                f"{len(names)} modes need a covariance of that size, got {matrix.shape}"
-            )
+        names = tuple(names)
+        matrix = _covariance_of(names, covariance)
         sigma = safe_sqrt(jnp.diag(matrix))
         scale = jnp.where(sigma == 0, 1.0, sigma)
         # A mode that never moves is still pushed by something: a noise of its own.
         shared = matrix / jnp.outer(scale, scale) + jnp.diag(1.0 * (sigma == 0))
-        if is_concrete(shared) and shared.size:
-            slack = 10 * len(names) * jnp.finfo(shared.dtype).eps
-            uneven = jnp.max(jnp.abs(shared - shared.T))
-            lowest = linalg.eigvalsh(shared)[0]
-            tied = jnp.any((sigma == 0)[:, None] & (matrix != 0))
-            if tied or not (uneven <= slack and lowest >= -slack):
-                raise ValueError(
-                    "covariance has to be finite, symmetric and positive semidefinite"
-                )
         times = [
             None if x is None else jnp.broadcast_to(as_float_leaf(x), sigma.shape)
             for x in (tau_s, settle_s)

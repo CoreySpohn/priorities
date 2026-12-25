@@ -172,6 +172,8 @@ def test_modes_with_a_push_in_common():
     for wrong in ([[4.0, 1.0], [0.5, 9.0]], [[1.0, 2.0], [2.0, 1.0]], [[0, 1.0]] * 2):
         with pytest.raises(ValueError, match="semidefinite"):
             Process.from_covariance(("a", "b"), wrong, 1.0)
+        with pytest.raises(ValueError, match="semidefinite"):
+            Gaussian.from_covariance(("a", "b"), jnp.zeros(2), wrong)
 
 
 def by_hand(law):
