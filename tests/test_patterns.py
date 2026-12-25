@@ -268,6 +268,21 @@ def test_imagined_patterns_are_those_that_the_data_allow(terms):
     np.testing.assert_allclose(sums.mean(axis=0), middle, 0, 4 * scatter)
 
 
+def test_an_imagined_pixel_has_a_noise_of_its_own():
+    """Fails if the shared value and the noise of an imagined set come from one key.
+
+    One pixel holds a pattern, a gain and noise, with a variance of one each. The data
+    leave two thirds of the variance of the pattern, and 100,000 draws give that to
+    0.5 percent. With one key it would be 0.90.
+    """
+    one = jnp.ones((1, 1, 1))
+    gain = Gaussian(("gain",), jnp.zeros(1), jnp.eye(1))
+    noise = GridNoise(one, 0 * one)
+    law = SetLaw(one, jnp.zeros((1, 1, 1), int), noise, one, one[None], gain, ((0,),))
+    drawn = law.imagine(one, 0, jax.random.key(0), 100_000)[1]
+    np.testing.assert_allclose(drawn.var(), 2 / 3, rtol=0.02)
+
+
 def test_a_derivative_in_the_size_follows_the_dense_law():
     """The slope of the log density along another size and noise is that of numpy."""
     terms = "loads grain free offsets"
