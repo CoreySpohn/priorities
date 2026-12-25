@@ -93,6 +93,8 @@ def test_ends_and_a_law_without_scatter():
     # Light that stands still is a step, and it has 2.0 in the second law.
     step = law.log_chance_above(jnp.array([1.9, 2.0, 2.1])[:, None])[:, 1]
     np.testing.assert_array_equal(step, [0.0, -np.inf, -np.inf])
+    # Neither strict tail contains a point mass at the threshold.
+    assert law.log_chance_below(2.0)[1] == -np.inf
     # A negative weight turns the law around.
     turned = pr.QuadraticLight([-1.0, -0.5], still=[-2.0, 0.0])
     np.testing.assert_allclose(

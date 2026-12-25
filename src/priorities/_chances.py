@@ -135,7 +135,7 @@ class AbstractSum(AbstractLaw):
         # What is left of one keeps its digits, unless the first was nearly all.
         rest = jnp.log1p(-jnp.exp(jnp.minimum(near, -jnp.finfo(near.dtype).eps)))
         over = value >= road.most
-        under = (value <= road.least) & ~over
+        under = value <= road.least
         low = jnp.where(over, 0.0, jnp.where(above, rest, near))
         high = jnp.where(under, 0.0, jnp.where(above, near, rest))
         return jnp.where(under, -jnp.inf, low), jnp.where(over, -jnp.inf, high)
