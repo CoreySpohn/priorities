@@ -375,10 +375,12 @@ class SetLaw(AbstractLaw):
         if self.image is not None:
             if self.image.size.shape != grid:
                 raise ValueError(f"image has shape {self.image.size.shape}, not {grid}")
-            if self.image.free is not None and self.noise.kernel is not None:
+            by_pixel = self.image.without_grain() is not None
+            if by_pixel and self.noise.kernel is not None:
                 raise ValueError(
-                    "a pattern of unknown size cannot be left out where neighboring "
-                    "pixels are coupled: give it a size, as a column of loads"
+                    "a pattern of unknown size, or one without the grain, cannot be "
+                    "left out where neighboring pixels are coupled: give it a size as "
+                    "a column of loads"
                 )
         if self.response.ndim != 4 or self.response.shape[:3] != shape:
             raise ValueError(f"response must be {shape} + (K,): {self.response.shape}")
@@ -537,6 +539,9 @@ class SetLaw(AbstractLaw):
         first, *keys = jax.random.split(key, 3)
         white = jax.random.normal(first, (image.unknowns, count), image.size.dtype)
         light = jnp.moveaxis(image.shine(white), -1, 0)
+        if image.ungrained is not None:
+            more = jax.random.split(jax.random.fold_in(key, 3), count)
+            light = light + jax.vmap(image.sample_ungrained)(more)
         keys = [jax.random.split(each, count) for each in keys]
         drawn = jax.vmap(self._drawn, out_axes=-1)(light, *keys)
         # What a draw of everything lacks to be the data, carried back to the patterns.

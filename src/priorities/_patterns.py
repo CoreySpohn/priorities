@@ -153,25 +153,36 @@ class Patterns(eqx.Module):
     exposures out of a column, or the part that they all share is lost with it. As many
     columns as there are exposures leave nothing.
 
+    **Patterns without the grain** go into ``ungrained``. They have a size, and each of
+    their pixels has a value for itself. A grain links all pixels of all ``loads`` in
+    one matrix, whose cost grows as the cube of their number. These leave before that,
+    at the cost of a pattern beside no grain. So they are the cheap way to say how large
+    light may be at most whose near pixels do go together. The law then takes it as
+    different from pixel to pixel, and a sum over pixels, such as the brightness of a
+    planet, sees less of it than of the real light. Its size has to be larger by the
+    root of the number of pixels that go together, or errors come out too small.
+
     Attributes:
         size: Standard deviation of the light in each pixel for a load of one, in the
             units of the data before pixels are coupled, shape ``(E, ny, nx)`` and any
             margin.
         loads: Exposures by patterns, ``(E, M)``. None for one pattern that all share.
         free: Exposures by patterns of unknown size, ``(E, F)``, or None.
-        grain: How near pixels go together, the same in every pattern, or None where
-            each pixel has a value for itself.
+        grain: How near pixels go together, the same in every pattern of ``loads``, or
+            None where each pixel has a value for itself.
+        ungrained: Exposures by patterns without the grain, ``(E, U)``, or None.
     """
 
     size: Array = eqx.field(converter=as_float_leaf)
     loads: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
     free: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
     grain: Grain | None = None
+    ungrained: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
 
     def __check_init__(self):
         if self.size.ndim != 3:
             raise ValueError(f"the size must be (E, ny, nx), got {self.size.shape}")
-        for name in ("loads", "free"):
+        for name in ("loads", "free", "ungrained"):
             table = getattr(self, name)
             if table is not None and (
                 table.ndim != 2 or len(table) != len(self.size) or not table.shape[1]
@@ -190,19 +201,22 @@ class Patterns(eqx.Module):
     @property
     def is_one(self) -> bool:
         """Whether this is one pattern for all exposures, each pixel for itself."""
-        return self.loads is None and self.free is None and self.grain is None
+        plain = self.loads is None and self.free is None and self.ungrained is None
+        return plain and self.grain is None
 
     @property
     def unknowns(self) -> int:
-        """Number of unknowns of the patterns that have a size."""
+        """Number of unknowns of the patterns in ``loads``."""
         return self._count * self.size[0].size
 
     @property
     def variance(self) -> Array:
         """Variance of the light, without the patterns of unknown size."""
-        if self.loads is None:
-            return self.size**2
-        return self.size**2 * jnp.sum(self.loads**2, axis=1)[:, None, None]
+        one = jnp.ones((len(self.size), 1)) if self.loads is None else self.loads
+        power = jnp.sum(one**2, axis=1)
+        if self.ungrained is not None:
+            power = power + jnp.sum(self.ungrained**2, axis=1)
+        return self.size**2 * power[:, None, None]
 
     def alike(self, reach: tuple[int, int]) -> Iterator:
         """Yield the covariance of the light in near pixels, for each step between them.
@@ -226,23 +240,26 @@ class Patterns(eqx.Module):
                 both = both * grain.alike(step)
             yield step, both
 
-    def only_free(self) -> "Patterns | None":
-        """Return the patterns of unknown size alone, or None."""
-        if self.free is None:
+    def without_grain(self) -> "Patterns | None":
+        """Return the patterns that a grain does not link, or None."""
+        if self.free is None and self.ungrained is None:
             return None
-        return Patterns(self.size, jnp.zeros((len(self.size), 1)), self.free)
+        none = jnp.zeros((len(self.size), 1))
+        return Patterns(self.size, none, self.free, ungrained=self.ungrained)
 
-    def columns(self) -> tuple[list[Array], list[Array]]:
-        """Return the light ``(E, ny, nx)`` for one unit of each pattern, in two lists.
+    def columns(self) -> tuple[list[Array], list[Array], list[Array]]:
+        """Return the light ``(E, ny, nx)`` for one unit of each pattern.
 
-        The first are those of unknown size, the second the others, without a grain.
+        In three lists: ``free``, ``loads`` without their grain, and ``ungrained``.
         """
 
         def of(table):
+            if table is None:
+                return []
             return [at[:, None, None] * self.size for at in table.T]
 
-        free = [] if self.free is None else of(self.free)
-        return free, [self.size] if self.loads is None else of(self.loads)
+        loads = [self.size] if self.loads is None else of(self.loads)
+        return of(self.free), loads, of(self.ungrained)
 
     def unfold(self, values: Array) -> Array:
         """Return the patterns ``(n, M, ny, nx)`` of unknowns ``(unknowns, n)``."""
@@ -299,7 +316,16 @@ class Patterns(eqx.Module):
         Nothing says how large a pattern of unknown size is, so a draw holds none.
         """
         values = jax.random.normal(key, (self.unknowns, 1), self.size.dtype)
-        return self.shine(values)[..., 0]
+        light = self.shine(values)[..., 0]
+        if self.ungrained is None:
+            return light
+        return light + self.sample_ungrained(jax.random.fold_in(key, 1))
+
+    def sample_ungrained(self, key: Array) -> Array:
+        """Draw the light of the patterns in ``ungrained``, for all exposures."""
+        shape = self.ungrained.shape[1], *self.size.shape[1:]
+        values = jax.random.normal(key, shape, self.size.dtype)
+        return self.size * jnp.einsum("ea,ayx->eyx", self.ungrained, values)
 
 
 def moved(image: Array, step: Sequence[int]) -> Array:

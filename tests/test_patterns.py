@@ -25,8 +25,9 @@ FORMS = {
     "loads": "loads",
     "grain": "grain",
     "free": "free",
-    "all": "loads grain free offsets",
-    "all without a grain": "loads free offsets",
+    "ungrained": "grain ungrained",
+    "all": "loads grain free ungrained offsets",
+    "all without a grain": "loads free ungrained offsets",
     "coupled": "loads grain offsets kernel",
     "coupled without a grain": "loads kernel",
 }
@@ -58,6 +59,7 @@ def make(terms, seed=0):
         "widths": rng.uniform(0.1, 0.4, (3, EXPOSURES)),
         "response": rng.normal(size=(*SHAPE, 1)),
         "data": 3 * rng.normal(size=SHAPE),
+        "ungrained": rng.normal(size=(EXPOSURES, 2)),
     }
 
 
@@ -70,7 +72,8 @@ def build(case, terms):
     offsets = ReadOffsets(*case["widths"]) if "offsets" in terms else None
     grain = Grain(case["grain"]) if "grain" in terms else None
     noise = GridNoise(case["before"], case["after"], term("kernel"), offsets)
-    image = Patterns(case["size"], term("loads"), term("free"), grain)
+    size, loads = case["size"], term("loads")
+    image = Patterns(size, loads, term("free"), grain, term("ungrained"))
     belief = Gaussian(("gain",), jnp.array([0.7]), jnp.array([[0.5]]))
     status = jnp.zeros(SHAPE, jnp.int32)
     reads = ((0,),) * EXPOSURES
@@ -107,6 +110,9 @@ def dense(case, terms):
     light, grain, couple = maps(case, terms)
     covariance = sum(one @ grain @ grain.T @ one.T for one in light)
     covariance += np.outer(case["response"], case["response"]) * 0.5**2
+    for load in case["ungrained"].T if "ungrained" in terms else ():
+        root = np.vstack([np.diag(case["size"][e].ravel() * load[e]) for e in range(4)])
+        covariance += root @ root.T
     y, x = np.divmod(np.arange(NY * NX), NX)
     signs = (-1.0) ** x
     lines = [y[:, None] == y, x[:, None] == x, np.outer(signs, signs)]
@@ -224,13 +230,14 @@ def test_a_law_may_have_no_shared_value():
     np.testing.assert_allclose(second, first, rtol=CLOSE)
 
 
-def test_draws_have_the_covariance_of_the_law():
+@pytest.mark.parametrize("terms", ["loads grain kernel", "loads grain ungrained"])
+def test_draws_have_the_covariance_of_the_law(terms):
     """The mean square of 20,000 draws is right between any two pixels of the set.
 
     The images compared are eight random ones, whose variance scatters by one percent.
-    Fails if a draw leaves out the grain, or draws a pattern anew for every exposure.
+    Fails if a draw leaves out the grain or the patterns without it, or draws a pattern
+    anew for every exposure.
     """
-    terms = "loads grain kernel"
     case = make(terms)
     law = build(case, terms)
     keys = jax.random.split(jax.random.key(0), 20_000)
@@ -241,7 +248,7 @@ def test_draws_have_the_covariance_of_the_law():
     np.testing.assert_allclose(seen, wanted, rtol=0.05)
 
 
-@pytest.mark.parametrize("terms", ["loads grain free offsets", "loads grain kernel"])
+@pytest.mark.parametrize("terms", ["loads grain free ungrained", "loads grain kernel"])
 def test_imagined_patterns_are_those_that_the_data_allow(terms):
     """Draws of the patterns behind data have the mean and covariance of numpy.
 
@@ -318,8 +325,9 @@ def test_what_does_not_fit_is_refused():
         Grain(jnp.ones((3, 4)))
     with pytest.raises(ValueError, match="loads needs a row for each of 2 exposures"):
         Patterns(size, loads=jnp.ones((3, 1)))
-    with pytest.raises(ValueError, match="cannot be left out where neighboring"):
-        build(make("free kernel"), "free kernel")
+    for terms in ("free kernel", "grain ungrained kernel"):
+        with pytest.raises(ValueError, match="cannot be left out where neighboring"):
+            build(make(terms), terms)
 
 
 def test_zero_load_has_zero_variance_slope():

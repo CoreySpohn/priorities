@@ -74,8 +74,8 @@ def _linked_root(noise, image, good):
     dense = image is not None and image.grain is not None
     reach = (0, 0)
     if noise.kernel is None:
-        # Patterns without a width have no grain, and leave with the pixels.
-        root = _PixelRoot(noise, image.only_free() if dense else image, good)
+        # Patterns that the grain does not link leave with the pixels.
+        root = _PixelRoot(noise, image.without_grain() if dense else image, good)
     else:
         root = _CoupledRoot(noise, good)
         dense = image is not None and not image.is_one
@@ -83,7 +83,7 @@ def _linked_root(noise, image, good):
             root = _ImageRoot(root, image.size)
         reach = tuple(_LOOK_BACK * (size // 2) for size in noise.kernel.shape)
     if noise.offsets is not None:
-        linked = image is not None and (not dense or image.free is not None)
+        linked = image is not None and (not dense or image.without_grain() is not None)
         root = _OffsetRoot(root, noise.offsets, reach, linked=linked)
     return _GrainRoot(root, image) if dense else root
 
@@ -245,7 +245,7 @@ class _PixelRoot(eqx.Module):
         variance = jnp.where(good, noise.before + noise.after, 1.0)
         scale = jnp.where(good, 1 / jnp.sqrt(variance), 0.0)
         volume, count = 0.5 * jnp.sum(jnp.log(variance)), jnp.sum(good)
-        free, wide = ([], []) if image is None else image.columns()
+        free, loads, ungrained = ([], [], []) if image is None else image.columns()
         columns, shrinks = [], []
         plain = []  # the same directions, without the noise as a measure
         for column in free:
@@ -265,7 +265,7 @@ class _PixelRoot(eqx.Module):
             plain.append((jnp.where(new, bare, 0.0), bare2))
             volume = volume + 0.5 * jnp.sum(jnp.log(length2) - jnp.log(bare2))
             count = count - jnp.sum(new)
-        for column in wide:
+        for column in loads + ungrained:
             b = jnp.where(good, column, 0.0) * scale
             b = _contract(columns, shrinks, b[..., None])[..., 0]
             length = jnp.sqrt(1 + jnp.sum(b**2, axis=0))
