@@ -328,9 +328,11 @@ INVALID = {
     "uniform": (lambda m: m.high, -2.0),
     "log_uniform": (lambda m: m.low, 0.0),
     "normal": (lambda m: m.scale, -1.3),
+    "normal, endless": (lambda m: m.loc, np.inf),
     "log_normal": (lambda m: m.scale, -0.6),
     "rayleigh": (lambda m: m.scale, 0.0),
     "beta": (lambda m: m.concentration1, -0.867),
+    "beta, endless": (lambda m: m.concentration1, np.inf),
     "truncated_normal": (lambda m: m.low, 3.0),
     "truncated_upper": (lambda m: m.base_dist.scale, -1.3),
     # The cuts lie 7 widths up and more. One minus the chance below them has 4 digits.

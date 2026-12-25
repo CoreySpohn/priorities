@@ -27,7 +27,7 @@ import jax
 import jax.numpy as jnp
 from hwoutils import linalg
 from hwoutils.constants import log_sqrt_2pi
-from hwoutils.leaves import as_float_leaf
+from hwoutils.leaves import as_float_leaf, is_concrete
 from hwoutils.numerics import safe_sqrt
 from jax import Array
 from jax.lax import stop_gradient
@@ -133,6 +133,27 @@ def _root_of(matrix):
     return scale[:, None] * solve_triangular(factor, corr, lower=True).T
 
 
+def _covariance_of(names, covariance):
+    """Take a covariance of some names, and refuse a known matrix that is none."""
+    matrix = as_float_leaf(covariance)
+    if matrix.shape != (len(names),) * 2:
+        raise ValueError(
+            f"{len(names)} names need a covariance of that size, got {matrix.shape}"
+        )
+    if is_concrete(matrix) and matrix.size:
+        sigma = safe_sqrt(jnp.diag(matrix))
+        scale = jnp.where(sigma > 0, sigma, 1.0)
+        even = matrix / jnp.outer(scale, scale)
+        slack = 10 * len(names) * jnp.finfo(even.dtype).eps
+        uneven = jnp.max(jnp.abs(even - even.T))
+        tied = jnp.any((sigma == 0)[:, None] & (matrix != 0))
+        if tied or not (uneven <= slack and linalg.eigvalsh(even)[0] >= -slack):
+            raise ValueError(
+                "covariance has to be finite, symmetric and positive semidefinite"
+            )
+    return matrix
+
+
 def _log_volume(triangle):
     return jnp.sum(jnp.log(jnp.abs(jnp.diagonal(triangle))))
 
@@ -180,7 +201,8 @@ class Gaussian(AbstractLaw):
             mean: Means, shape ``(n,)``.
             covariance: Symmetric, without a negative direction, shape ``(n, n)``.
         """
-        return cls(names, mean, _root_of(as_float_leaf(covariance)))
+        names = tuple(names)
+        return cls(names, mean, _root_of(_covariance_of(names, covariance)))
 
     def sample(self, key: Array) -> Array:
         """Draw one value of every coordinate.
@@ -209,6 +231,11 @@ class Gaussian(AbstractLaw):
         Returns:
             The log density, and negative infinity off the support.
         """
+        if jnp.shape(value) != self.mean.shape:
+            raise ValueError(
+                f"expected one value for each of {self.names}, got shape "
+                f"{jnp.shape(value)}"
+            )
         root = self.select(self.names).root
         scale = _peak(root.T)
         rows = root / scale[:, None]

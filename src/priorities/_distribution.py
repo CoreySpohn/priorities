@@ -43,7 +43,8 @@ class AbstractDistribution(AbstractLaw):
         """Refuse concrete parameters outside their domain; skip tracers."""
         valid = is_valid(self)
         if not isinstance(valid, jax.core.Tracer) and not bool(jnp.all(valid)):
-            raise ValueError(f"parameters outside their domain: {self}")
+            shown = eqx.tree_pformat(self, short_arrays=False)
+            raise ValueError(f"parameters outside their domain: {shown}")
 
     @abstractmethod
     def support(self) -> tuple[Array, Array]:
@@ -189,13 +190,16 @@ def bounded(dist: AbstractDistribution, valid, low, high) -> tuple[Array, Array]
 
     Args:
         dist: Distribution supplying the batch shape and precision.
-        valid: Mask of parameters within the distribution's domain.
+        valid: Mask of parameters within the distribution's domain. A parameter that
+            is not finite is outside of it.
         low: Lower bound, scalar or array.
         high: Upper bound, scalar or array.
 
     Returns:
         Lower and upper bounds, each NaN where the parameters are invalid.
     """
+    for parameter in jax.tree.leaves(dist):
+        valid = valid & jnp.isfinite(parameter)
     shape, dtype = draw_spec(dist, ())
     bounds = (jnp.asarray(x, dtype) for x in (low, high))
     return tuple(jnp.broadcast_to(_mask_fill(valid, x, jnp.nan), shape) for x in bounds)

@@ -224,6 +224,11 @@ class MultivariateNormal(AbstractDistribution):
         return _mask_fill(self._status(out, arg)[..., None] == 0, out, jnp.nan)
 
     def _whiten(self, value):
+        if value.shape[-1:] != self.loc.shape[-1:]:
+            raise ValueError(
+                f"expected points with {self.loc.shape[-1]} coordinates on the last "
+                f"axis, got shape {value.shape}"
+            )
         return _solve_lower(self.scale_tril, value - self.loc)
 
     def _coloured(self, u: Array) -> Array:
@@ -290,6 +295,18 @@ class Mixture(AbstractDistribution):
     mixing_logits: Array = eqx.field(converter=as_float_leaf)
     component_distribution: AbstractDistribution
     has_icdf: ClassVar[bool] = False
+
+    def __check_init__(self):
+        """Refuse a number of weights that is not that of the components."""
+        low, _ = self.component_distribution.support()
+        batch = low.shape[: low.ndim - self.event_dim]
+        weights = self.mixing_logits.shape
+        # One weight would count for every component, and the density for more than one.
+        if not weights or weights[-1:] != batch[-1:]:
+            raise ValueError(
+                f"a mixture needs one weight for each component, got weights {weights} "
+                f"for components {batch}"
+            )
 
     @property
     def event_dim(self) -> int:

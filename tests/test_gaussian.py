@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from scipy.stats import multivariate_normal
 
-from priorities import Factor, Gaussian
+from priorities import Factor, Gaussian, MultivariateNormal
 
 pytestmark = pytest.mark.float64_only(reason="named Gaussians are 64-bit by contract")
 
@@ -357,6 +357,9 @@ def test_one_decision_on_rank_serves_every_reading(weak):
         np.testing.assert_array_equal(np.isnan(root).any(axis=1), flat)
 
 
+PLANE = MultivariateNormal(jnp.zeros(2), jnp.eye(2))
+
+
 def test_the_density_of_a_belief():
     """The density equals the dense one, and the one on the support when singular.
 
@@ -391,6 +394,11 @@ def test_the_density_of_a_belief():
         wanted = -0.5 * float(away @ solved[:, 0]) - 0.5 * log_det - 2 * LOG_2PI
         assert float(first) == pytest.approx(wanted, rel=1e-9), label
     assert singular == 12
+    # One value would stand for both coordinates, and a column for four of them.
+    for law in (Gaussian(("a", "b"), jnp.zeros(2), jnp.eye(2)), PLANE):
+        for value in (jnp.zeros(1), jnp.zeros((2, 1))):
+            with pytest.raises(ValueError, match="got shape"):
+                law.log_prob(value)
 
 
 @pytest.mark.parametrize("columns", [0, 1, 2])
