@@ -480,16 +480,24 @@ class WeightedCounts(AbstractSum):
         share = self.mean_e * place**2
         total = jnp.sum(share, axis=-1, keepdims=True)
         some = jnp.where(total > 0, total, 1.0)
-        now, last = safe_sqrt(share / some), jnp.zeros_like(share)
-        beside = jnp.zeros_like(total)
+        # A root of next to nothing and not of zero, for slopes in a mean of zero.
+        eps = jnp.finfo(share.dtype).eps
+        now = jnp.sqrt(share / some + eps)
+        last = jnp.zeros_like(share)
+        beside, more = jnp.zeros_like(total), jnp.ones_like(total, bool)
         middle, sides = [], []
-        for _ in range(groups):
-            # One step of Lanczos on the diagonal matrix of the weights.
-            middle.append(jnp.sum(place * now**2, axis=-1))
-            rest = (place - middle[-1][..., None]) * now - beside * last
-            beside = jnp.linalg.norm(rest, axis=-1, keepdims=True)
+        for k in range(groups):
+            # One step of Lanczos on the diagonal matrix of the weights. It ends when
+            # there are as many as different weights, and what is left is rounding. The
+            # other steps get places of their own, where no weight lies.
+            mean = jnp.sum(place * now**2, axis=-1, keepdims=True)
+            middle.append(jnp.where(more, mean, -2.0 - k)[..., 0])
+            rest = (place - mean) * now - beside * last
+            size = safe_sqrt(jnp.sum(rest**2, axis=-1, keepdims=True))
+            more = more & (size > eps**0.75)
+            beside = jnp.where(more, size, 0.0)
             sides.append(beside[..., 0])
-            last, now = now, rest / jnp.where(beside > 0, beside, 1.0)
+            last, now = now, jnp.where(more, rest / jnp.where(more, size, 1.0), 0.0)
         middle, sides = jnp.stack(middle, -1), jnp.stack(sides, -1)[..., :-1]
         matrix = jnp.zeros((*middle.shape, groups), middle.dtype)
         at = jnp.arange(groups)
@@ -498,8 +506,9 @@ class WeightedCounts(AbstractSum):
         matrix = matrix.at[..., at[:-1], at[1:]].set(sides)
         places, vectors = linalg.eigh(matrix)
         shares = total * vectors[..., 0, :] ** 2
+        places = jnp.where(places < -1.5, 0.0, places)
         # A place at zero is noise that many small counts make, which is normal.
-        counted = jnp.abs(places) > jnp.finfo(places.dtype).eps ** (1 / 3)
+        counted = jnp.abs(places) > eps ** (1 / 3)
         means = jnp.where(counted, shares / jnp.where(counted, places, 1.0) ** 2, 0.0)
         smooth = jnp.sum(jnp.where(counted, 0.0, shares), axis=-1) * unit[..., 0] ** 2
         read = jnp.sqrt(self._read_variance() + smooth)[..., None]

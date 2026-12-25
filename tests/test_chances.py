@@ -195,7 +195,7 @@ def test_heaps_of_whole_counts():
 
 
 def test_few_kinds_of_counts_stand_for_many():
-    """Fails if the condensed law loses a part of its variance, its skew or its mean.
+    """Fails if the condensed law loses a part of its variance, skew, mean or slopes.
 
     Two counts with 200 random weights of both signs, so that a sum of 4 kinds has to
     stand for a real spread. tol: judged, 5 percent of a chance is 0.01 of a sigma.
@@ -213,6 +213,20 @@ def test_few_kinds_of_counts_stand_for_many():
     # Weights that cancel leave noise without a skew, and one kind takes all of it.
     even = pr.WeightedCounts([1.0, -1.0], [3.0, 3.0], 0.1).condensed(1)
     np.testing.assert_allclose(even.log_chance_above(0.0), np.log(0.5), rtol=1e-12)
+
+    # Four kinds hold two or three exactly, and so all slopes: of weights that are
+    # equal, and in a mean that is zero.
+    def slopes(point, kinds):
+        def chance(weights, mean_e):
+            law = pr.WeightedCounts(weights, mean_e, 0.5)
+            law = law if kinds is None else law.condensed(kinds)
+            return law.log_chance_above(4.0)
+
+        return jax.grad(chance, (0, 1))(*map(jnp.array, point))
+
+    for point in (([1.0, 1.0], [3.0, 2.0]), ([1.0, 0.6, -0.4], [3.0, 2.0, 0.0])):
+        few, whole = slopes(point, 4), slopes(point, None)
+        np.testing.assert_allclose(few, whole, rtol=1e-6)
 
 
 @pytest.mark.medium(reason="scores of 10,000 draws")
