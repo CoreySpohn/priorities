@@ -33,6 +33,7 @@ BAD = 1 << 9
 NAMES = ("gain", "unread", "drift")
 READS = (2, 0)
 SHAPE = (3, 8, 8)
+PART = 3  # pixels of a row with one offset, so that the last ones of 8 are fewer
 IMAGES = np.random.default_rng(1).normal(size=(*SHAPE, 2))
 
 
@@ -63,6 +64,7 @@ def make(shape=SHAPE, margin=1, integrations=2, seed=0, share=0.005):
         "column": rng.uniform(0.1, 0.4, exposures),
         "alternating": rng.uniform(0.1, 0.4, exposures),
         "level": rng.uniform(0.1, 0.4, exposures),
+        "part": np.linspace(0.2, 0.4, exposures),
         "weights": weights,
         "response": rng.normal(size=(*shape, 2)),
         "belief": rng.normal(size=3),
@@ -81,6 +83,8 @@ def build(case, terms="kernel offsets image unknowns"):
         case["alternating"],
         weights,
         case["level"] if "level" in terms else None,
+        case["part"] if "part" in terms else None,
+        part_columns=PART,
     )
     return SetLaw(
         case["mean"],
@@ -132,6 +136,9 @@ def dense(case, terms="kernel offsets image unknowns"):
             shared = sum(w**2 * line for w, line in zip(widths, lines, strict=True))
             if "level" in terms:
                 shared = shared + case["level"][e] ** 2 * np.ones((size, size))
+            if "part" in terms:
+                one_part = lines[0] & (x[:, None] // PART == x // PART)
+                shared = shared + case["part"][e] ** 2 * one_part
             block = block + shared * (weights.T @ weights)
         blocks[e][f] = block
     response = 0 * case["response"][..., :1].repeat(3, axis=-1).reshape(-1, 3)
@@ -206,6 +213,9 @@ def score(cases, terms):
         ("kernel offsets image unknowns", 1, 2),
         ("offsets level unknowns", 0, 2),
         ("kernel offsets level image unknowns", 1, 2),
+        ("offsets part unknowns", 0, 1),
+        ("offsets level part image", 0, 2),
+        ("kernel offsets level part image unknowns", 1, 2),
     ],
 )
 def test_scoring_equals_the_dense_covariance(terms, margin, integrations):
@@ -220,7 +230,7 @@ def test_scoring_equals_the_dense_covariance(terms, margin, integrations):
     term has an effect of its own at zero strength, or if a score is worse than it says.
     """
     case = make(margin=margin, integrations=integrations)
-    lines = ("row", "column", "alternating", "level")
+    lines = ("row", "column", "alternating", "level", "part")
     absent = {key: 0 * case[key] for key in lines}
     known = {"root": 0 * case["root"]}
     cases = [case, case | known, case | absent | {"kernel": coupling(0.0)}]
@@ -229,7 +239,7 @@ def test_scoring_equals_the_dense_covariance(terms, margin, integrations):
         assert status == 0
         assert error < (1e-14 if exact else 3e-7)
         log_prob, *rest = condition(case, terms)
-        assert abs(found[0] - log_prob) <= error + 1e-10
+        assert abs(found[0] - log_prob) <= error + 1e-12 * abs(log_prob)
         # Without unknowns there is no belief to compare.
         for got, want in zip(found[1:], rest, strict=True):
             want = want if got.size else got
@@ -385,7 +395,7 @@ def test_draws_have_the_covariance_that_is_scored():
     exposure, if the noise of the light is not coupled, or if a variance is a width.
     """
     case = make((2, 3, 4))
-    terms = "kernel offsets level image unknowns"
+    terms = "kernel offsets level part image unknowns"
     count = 40_000
 
     @eqx.filter_jit
