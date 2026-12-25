@@ -15,6 +15,12 @@ except ImportError:  # pragma: no cover - source tree without a generated versio
     except PackageNotFoundError:
         __version__ = "0.0.0+unknown"
 
+from priorities._chances import (
+    AbstractSum,
+    IndependentSum,
+    QuadraticLight,
+    WeightedCounts,
+)
 from priorities._composite import Mixture, MultivariateNormal, TruncatedDistribution
 from priorities._distribution import AbstractDistribution
 from priorities._gaussian import Factor, Gaussian
@@ -48,12 +54,14 @@ __all__ = [
     "INVALID_VARIANCE",
     "AbstractDistribution",
     "AbstractLaw",
+    "AbstractSum",
     "Beta",
     "Factor",
     "Gaussian",
     "Grain",
     "GridNoise",
     "GroupedLaw",
+    "IndependentSum",
     "LogNormal",
     "LogUniform",
     "Mixture",
@@ -62,12 +70,14 @@ __all__ = [
     "Path",
     "Patterns",
     "Process",
+    "QuadraticLight",
     "Rayleigh",
     "ReadOffsets",
     "Scored",
     "SetLaw",
     "TruncatedDistribution",
     "Uniform",
+    "WeightedCounts",
     "__version__",
     "chi_square_sd",
     "correlation",
