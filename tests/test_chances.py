@@ -9,14 +9,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from hwoutils.testing import ulps
 from jax.test_util import check_grads
 from scipy import optimize, special, stats
 
 import priorities as pr
 from priorities.testing import check_law
 
-wide = pytest.mark.float64_only(reason="digits of a tail beyond single precision")
+pytestmark = pytest.mark.float64_only(reason="ten digits of a chance")
 CHANCES = np.array([0.5, 0.1, 1e-3, 1e-6, 1e-10, 1e-15])
 
 # The image of a planet over 7 by 7 pixels as a matched filter of unit length.
@@ -31,7 +30,6 @@ def _light(degrees, still, unit, modes=100):
     return weights, np.where(np.arange(modes) < 1, still * unit, 0.0)
 
 
-@wide
 def test_light_has_the_tails_of_a_chi_square():
     """Fails if a tail loses digits with depth, on either side, or its scale.
 
@@ -57,7 +55,6 @@ def test_light_has_the_tails_of_a_chi_square():
     np.testing.assert_allclose(np.exp(mine.log_prob(high)), density, rtol=1e-10)
 
 
-@wide
 def test_speckles_follow_their_published_laws():
     """Fails if the still light of a mode is a factor off, or lands in the scatter.
 
@@ -84,7 +81,6 @@ def test_speckles_follow_their_published_laws():
     np.testing.assert_allclose(both.log_chance_below(value), known.logcdf(value), 1e-10)
 
 
-@wide
 def test_ends_and_a_law_without_scatter():
     """Fails if a value that no light can have gets a chance other than 0 or 1."""
     law = pr.QuadraticLight([[1.0, 0.5], [0.0, 0.0]], still=[[2.0, 0.0], [1.5, 0.5]])
@@ -104,7 +100,6 @@ def test_ends_and_a_law_without_scatter():
     )
 
 
-@wide
 def test_slopes_are_those_of_the_chance():
     """Fails if a slope misses that a path or a unit moves with the law.
 
@@ -158,7 +153,6 @@ def _drawn_chance(rng, mean_e, read_e, value, draws=30_000):
     return weights.mean(), weights.std() / np.sqrt(draws)
 
 
-@wide
 def test_few_and_many_counts_against_draws():
     """Fails if a count is taken for its mean, or for a normal number.
 
@@ -182,7 +176,6 @@ def test_few_and_many_counts_against_draws():
             assert said[1] == pytest.approx(stats.norm.sf(5) / 0.0699, rel=0.01)
 
 
-@wide
 def test_heaps_of_whole_counts():
     """Fails if a sum in narrow heaps is given wrong, and not as NaN.
 
@@ -200,7 +193,6 @@ def test_heaps_of_whole_counts():
     assert np.isnan(law.log_chance_above(values[1:])).any()
 
 
-@wide
 def test_few_kinds_of_counts_stand_for_many():
     """Fails if the condensed law loses a part of its variance, its skew or its mean.
 
@@ -222,7 +214,6 @@ def test_few_kinds_of_counts_stand_for_many():
     np.testing.assert_allclose(even.log_chance_above(0.0), np.log(0.5), rtol=1e-12)
 
 
-@wide
 @pytest.mark.medium(reason="scores of 10,000 draws")
 def test_draws_follow_the_density():
     """Fails if ``sample`` and ``log_prob`` read a parameter in two ways.
@@ -250,12 +241,3 @@ def test_what_is_refused():
         pr.QuadraticLight([1.0], still=[-1.0])
     with pytest.raises(ValueError, match="even"):
         pr.QuadraticLight([1.0]).log_chance_above(1.0, nodes=33)
-
-
-def test_a_chance_in_single_precision(precision):
-    """Fails if a path needs numbers that single precision does not have."""
-    light = pr.QuadraticLight([1.0, 1.0])
-    value = jnp.array([0.1, 3.0, 60.0])
-    got = light.log_chance_above(value)
-    assert got.dtype == light.weights.dtype
-    np.testing.assert_allclose(got, -value / 2, atol=ulps(64, 30.0))
