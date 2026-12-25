@@ -9,14 +9,14 @@ from hwoutils import linalg
 from hwoutils.leaves import as_float_leaf, is_concrete, optional
 from hwoutils.numerics import safe_sqrt
 from jax import Array, random
-from jax.scipy.linalg import block_diag, solve_triangular
+from jax.scipy.linalg import block_diag
 
 from priorities._gaussian import (
     Gaussian,
     _check_names,
     _compress,
-    _flat_directions,
     _positions,
+    _root_of,
 )
 from priorities._windows import (
     PLACES,
@@ -25,6 +25,7 @@ from priorities._windows import (
     fade,
     fade_between,
     lag_chains,
+    product_chains,
     window_chains,
 )
 
@@ -42,6 +43,18 @@ def _seconds(value, *, signed=False):
     if not signed:
         value = eqx.error_if(value, value < 0, "time interval must be nonnegative")
     return eqx.error_if(value, ~jnp.isfinite(value), "time must be finite")
+
+
+def _edges(start_s, stop_s):
+    """Return the edges of some windows, which are instants without any stops."""
+    start = as_float(start_s)
+    stop = start if stop_s is None else as_float(stop_s)
+    if start.ndim != 1 or start.shape != stop.shape:
+        raise ValueError(
+            f"windows need one row of starts and stops, got {start.shape} and "
+            f"{stop.shape}"
+        )
+    return start, eqx.error_if(stop, stop < start, "a window ends before it starts")
 
 
 def _positive(r):
@@ -63,20 +76,6 @@ def _diagonals(blocks):
             for i in range(blocks.shape[1])
         ]
     )
-
-
-def _root_of(matrix):
-    """Return a square root of a covariance, which may have flat directions.
-
-    They are filled in only for the solve, so tied and constant modes have a finite
-    derivative and get no extra variance.
-    """
-    scale = safe_sqrt(jnp.diag(matrix))
-    scale = jnp.where(scale == 0, 1.0, scale)
-    corr = matrix / jnp.outer(scale, scale)
-    flat, _ = _flat_directions(corr)
-    factor = jnp.linalg.cholesky(corr + flat @ flat.T)
-    return scale[:, None] * solve_triangular(factor, corr, lower=True).T
 
 
 def _pieces_of(slope, count):
@@ -155,8 +154,9 @@ class Process(eqx.Module):
 
     Ask a process for draws at some times (:meth:`sample`), for one history that can be
     read anywhere (:meth:`path`), for the covariance of its values and window means
-    (:meth:`covariance`), or carry a belief with it (:meth:`advance`). All of them are
-    exact, at any step.
+    (:meth:`covariance`) or of the products of two modes, which light is made of
+    (:meth:`product_covariance`), or carry a belief with it (:meth:`advance`). All of
+    them are exact, at any step.
 
     Use 64-bit values throughout. Infinite memory gives a constant. A time may be 1e12
     times as long as a memory. Beyond that the noise of the state at its end is lost,
@@ -436,19 +436,53 @@ class Process(eqx.Module):
         Returns:
             Shape ``(E, M, E, M)``. As ``(E * M, E * M)`` it is a matrix.
         """
-        start = as_float(start_s)
-        stop = start if stop_s is None else as_float(stop_s)
-        if start.ndim != 1 or start.shape != stop.shape:
-            raise ValueError(
-                f"windows need one row of starts and stops, got {start.shape} and "
-                f"{stop.shape}"
-            )
-        stop = eqx.error_if(stop, stop < start, "a window ends before it starts")
-        later = jnp.stack(window_chains(self._rates(), start, stop))
+        later = jnp.stack(window_chains(self._rates(), *_edges(start_s, stop_s)))
         half = jnp.einsum(
             "jkl,mk,nl,jlab->ambn",
             self._related(), self.gain, self.gain, later, optimize="optimal",
         )  # fmt: skip
+        return half + jnp.transpose(half, (2, 3, 0, 1))
+
+    def product_covariance(self, start_s: Array, stop_s: Array | None = None) -> Array:
+        """Return the covariance of the products of two modes, averaged over windows.
+
+        Light is quadratic in a wavefront, so this says how the light of a drift in one
+        exposure goes with that in another. A product is the mean of ``x_i * x_j`` over
+        a window, for a pair of modes ``i <= j``. For a normal history the products at
+        two instants have the covariance ``R_im * R_jn + R_in * R_jm``, with ``R_im``
+        that of mode ``i`` at the first instant and mode ``m`` at the second (Isserlis
+        1918). Its average over both windows is a closed form, as in
+        :meth:`covariance`. Products of different pairs go together where modes share a
+        piece or a noise, and not otherwise. The products are no normal numbers, and
+        their large values are more common than those of one.
+
+        Args:
+            start_s: Start of each window in seconds, shape ``(E,)``.
+            stop_s: End of each, at its start or later, or None for instants.
+
+        Returns:
+            Shape ``(E, P, E, P)`` for the ``P = M * (M + 1) / 2`` pairs in the order of
+            ``numpy.triu_indices(M)``: the first mode with itself, with the second, and
+            so on. The mean of a product is an entry of ``covariance([0.0])``.
+        """
+        edges, rates = _edges(start_s, stop_s), self._rates()
+        # How a mode goes with another one later, by the piece that is read later.
+        with_later = jnp.einsum(
+            "pkl,ik,ml->piml", self._related(), self.gain, self.gain, optimize="optimal"
+        )
+
+        def beside(first):
+            """Sum over the pieces that one piece is multiplied with."""
+            later = product_chains(first[:, None], rates, *edges)
+            return jnp.einsum("qjnl,pqlab->pjnab", with_later, later)
+
+        # One piece at a time, because the pairs of all of them would fill the memory.
+        half = jnp.einsum(
+            "pimk,kpjnab->ijmnab", with_later, jax.lax.map(beside, rates.T)
+        )
+        i, j = jnp.triu_indices(len(self.names))
+        half = half[i, j]
+        half = jnp.transpose(half[:, i, j] + half[:, j, i], (2, 0, 3, 1))
         return half + jnp.transpose(half, (2, 3, 0, 1))
 
     def stationary(self) -> Gaussian:

@@ -213,8 +213,10 @@ two_paces = pr.Process(("focus",), [0.5], [600.0, 36000.0], mix=[[1.0, 2.0]])
 assert two_paces.states == ("focus", "piece:0", "piece:1")
 ```
 
-Light is quadratic in a field. `product_correlation` averages the product of two such
-correlations over windows, which is what the light of a drift needs.
+Light is quadratic in a field, so the light of a drift is made of products of two modes.
+`law.product_covariance(start_s, stop_s)` says how their means over windows go together, also
+for modes that share a piece or a noise. `product_correlation` is the same for two single
+pieces of size one.
 
 ## Exposures that share unknowns
 
@@ -259,6 +261,14 @@ assert weighted.shape == (2, 8, 8, 1) and weighted[0, 2, 2, 0] == 0
 A model that does not predict a recorded pixel is refused: the log density is negative
 infinity, and `scored.status` keeps the reason. To score fewer pixels, mark them unknown
 in the status of the data, once and for every trial. The noise variance must be positive.
+
+Whether the data fit is a question to their chi square. `chi_square_sd` says how rare one is,
+in standard deviations of a normal number, from what it is expected to be and its variance.
+A 5 then means the same for five data as for 50,000:
+
+```python
+assert round(float(pr.chi_square_sd(37.0, 5.0, 10.0)), 1) == 4.7
+```
 
 `GroupedLaw` scores several `SetLaw` over one belief: two cameras, or two stars in turn.
 Each group keeps its own grid, noise and unknown per pixel, and the groups share the

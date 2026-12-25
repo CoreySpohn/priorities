@@ -1,7 +1,6 @@
 """How alike two instants, or two windows of time, are for a value that forgets."""
 
 import math
-from collections.abc import Callable
 from itertools import pairwise
 
 import jax.numpy as jnp
@@ -196,8 +195,8 @@ def correlation(lag_s: Array, tau_s: Array, settle_s: Array | None = None) -> Ar
     """Return how alike a drifting value is to itself after a time.
 
     The value is one mode of a :class:`~priorities.Process`: it forgets with the memory
-    ``tau_s``, and with ``settle_s`` it follows what forgets with that delay. Pass it to
-    :func:`window_correlation` for the averages over windows.
+    ``tau_s``, and with ``settle_s`` it follows what forgets with that delay.
+    :meth:`~priorities.Process.covariance` averages it over windows.
 
     Args:
         lag_s: Times between two instants, zero or more, in seconds.
@@ -214,6 +213,39 @@ def correlation(lag_s: Array, tau_s: Array, settle_s: Array | None = None) -> Ar
         return jnp.exp(-b)
     a = lag / as_float(settle_s).reshape(shape)
     return jnp.exp(-a) + a * fade_between(a, b)
+
+
+def product_chains(one, other, start_s, stop_s):
+    """Average what is left of two kicks, multiplied, over two windows.
+
+    Each kick feeds a chain of one or two rates, as in :func:`_chains`: that of a memory
+    and then that of settling. The product of two exponentials is one with the sum of
+    their rates. Where both chains have two rates, either may be the first to go on to
+    its second one, so that product is a sum over the two orders.
+
+    Args:
+        one: Rates of the first chain, shape ``(J, ...)`` with ``J`` one or two.
+        other: Those of the second, as many, of a shape that broadcasts with it.
+        start_s: Start of each window, shape ``(E,)``.
+        stop_s: End of each window, at its start or later, shape ``(E,)``.
+
+    Returns:
+        Shape ``(J, J, ..., E, E)``. Entry ``(i, j)`` is the product of the first
+        ``i + 1`` rates of one chain and the first ``j + 1`` of the other. The second
+        time is the later one, as in :func:`window_chains`.
+    """
+    begin = one[0] + other[0]
+    if len(one) == 1:
+        return window_chains(begin[None], start_s, stop_s)[0][None, None]
+    turned = jnp.stack((one[1] + other[0], one[0] + other[1]))
+    chain = jnp.stack(jnp.broadcast_arrays(begin, turned, one[1] + other[1]))
+    neither, single, both = window_chains(chain, start_s, stop_s)
+    return jnp.stack(
+        (
+            jnp.stack((neither[0], single[1])),
+            jnp.stack((single[0], both.sum(0))),
+        )
+    )
 
 
 def product_correlation(
@@ -241,65 +273,17 @@ def product_correlation(
     Returns:
         Averages, shape ``(..., E, E)``.
     """
-    one, other = jnp.moveaxis(1 / as_float(tau_s), -1, 0)
+    slow = jnp.moveaxis(1 / as_float(tau_s), -1, 0)[None]
     if settle_s is None:
-        total = window_chains([one + other], start_s, stop_s)[0]
+        total = product_chains(slow[:, 0], slow[:, 1], start_s, stop_s)[0, 0]
         return total + jnp.swapaxes(total, -1, -2)
-    settle = jnp.moveaxis(as_float(settle_s), -1, 0)
+    settle = jnp.moveaxis(as_float(settle_s), -1, 0)[None]
     at_once = settle == 0
-    faster = jnp.where(at_once, 1.0, 1 / jnp.where(at_once, 1.0, settle))
-    share = jnp.where(at_once, 0.0, jnp.stack((one, other)))[..., None, None]
+    fast = jnp.where(at_once, 1.0, 1 / jnp.where(at_once, 1.0, settle))
+    rates = jnp.concatenate((slow, fast))
     # With the rates q of memory and p of settling, the correlation of a history is
-    # exp(-q t) and q times the chain of q and p. In a product either q may give way to
-    # its p first, and the part in which both have done so is a sum over the two orders.
-    ends = one + other, faster.sum(0)
-    turned = jnp.stack((faster[0] + other, one + faster[1]))
-    chain = jnp.stack(jnp.broadcast_arrays(ends[0], turned, ends[1]))
-    x, y, z = window_chains(chain, start_s, stop_s)
-    total = x[0] + jnp.sum(share * y, 0) + share[0] * share[1] * jnp.sum(z, 0)
+    # exp(-q t) and q times the chain of q and p.
+    shares = jnp.concatenate((jnp.ones_like(slow), jnp.where(at_once, 0.0, slow)))
+    table = product_chains(rates[:, 0], rates[:, 1], start_s, stop_s)
+    total = jnp.einsum("i...,j...,ij...ab->...ab", shares[:, 0], shares[:, 1], table)
     return total + jnp.swapaxes(total, -1, -2)
-
-
-def window_correlation(
-    correlation: Callable[[Array], Array], start_s: Array, stop_s: Array
-) -> Array:
-    """Average a function of the time between two instants over two windows.
-
-    It is the covariance of the window means of a history of unit variance, for windows
-    of any length. They may touch, overlap or be equal, as those of two cameras are. For
-    a value that forgets with one memory::
-
-        window_correlation(lambda lag_s: jnp.exp(-lag_s / tau_s), start_s, stop_s)
-
-    This takes 2,460 values of the function for each pair of windows. Where it is the
-    product of two of :func:`correlation`, as for the light of a drift,
-    :func:`product_correlation` is exact and far quicker.
-
-    Args:
-        correlation: Takes lags in seconds, all positive, and returns an array whose
-            last axes are those of the lags. It is smooth, except at zero.
-        start_s: Start of each window, shape ``(E,)``.
-        stop_s: End of each window, later than its start, shape ``(E,)``.
-
-    Returns:
-        Averages, shape ``(..., E, E)``.
-    """
-    start, stop = as_float(start_s), as_float(stop_s)
-    a, b, c, d = start[:, None], stop[:, None], start, stop
-    # The time that a window shares with the other one, moved by a lag, is a trapezoid.
-    first, second = a - c, b - d
-    low, high = jnp.minimum(first, second), jnp.maximum(first, second)
-    kinks = jnp.stack(jnp.broadcast_arrays(a - d, low, high, b - c))
-    places, weights = jnp.asarray((PLACES, WEIGHTS), start.dtype)
-    total = 0.0
-    for sign, edges in ((1.0, kinks), (-1.0, -kinks[::-1])):
-        edges = jnp.maximum(edges, 0.0)
-        width = jnp.diff(edges, axis=0)
-        lag = edges[:-1, ..., None] + width[..., None] * places
-        moved = sign * lag
-        shared = jnp.minimum(b[..., None], d[..., None] + moved) - jnp.maximum(
-            a[..., None], c[..., None] + moved
-        )
-        weight = jnp.maximum(shared, 0.0) * width[..., None] * weights
-        total = total + jnp.sum(correlation(lag) * weight, axis=(-4, -1))
-    return total / ((b - a) * (d - c))

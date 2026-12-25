@@ -850,6 +850,44 @@ class Scored(eqx.Module):
         return solved if several else solved[0]
 
 
+def chi_square_sd(chi_square: Array, mean: Array, variance: Array) -> Array:
+    """Return how rare a chi square is, in standard deviations of a normal number.
+
+    The cube root of a chi square is close to a normal number (Wilson and Hilferty
+    1931). So a 5 has about the same small chance for five data as for 50,000, and good
+    data scatter by one about zero. A chi square less its mean, over its scatter, does
+    not say that: for five data it is 10.6 where the chance is that of a 5.
+
+    The degrees of freedom are read from the mean and the variance. So it also serves a
+    chi square of which a fit has taken a share, or one of photon counts, whose variance
+    is larger. What it reads where the true number is 5: 4.79 for three data, 4.84 for
+    five and 4.96 for 30. Rows that a fit follows in part read 4.8 to 5.3, and up to 5.9
+    where it leaves a fifth of each of many. Good photon counts pass 3 up to 2.4 times
+    as often as a normal number, and 4 up to 8 times, at 0.3 electrons in 30 pixels.
+
+    To ask what is left after one more source, take its gain off the chi square first.
+    The number itself is no sum.
+
+    Args:
+        chi_square: The chi square.
+        mean: What it is expected to be: the number of data, less what a fit has taken.
+        variance: Its variance, twice the mean for normal data that nothing was fitted
+            to. Zero says that nothing is left to ask about, and the number is then
+            zero.
+
+    Returns:
+        The number. Above zero the data are farther from the law than expected, and
+        below zero they are nearer to it.
+    """
+    nothing = variance == 0
+    chi_square, mean, variance = (
+        jnp.where(nothing, 1.0, x) for x in (chi_square, mean, variance)
+    )
+    part = variance / (3 * mean) ** 2
+    value = (jnp.cbrt(chi_square / mean) - 1 + part) / jnp.sqrt(part)
+    return jnp.where(nothing, 0.0, value)
+
+
 class GroupedLaw(AbstractLaw):
     """The law of sets of exposures that share some unknowns and nothing else.
 
