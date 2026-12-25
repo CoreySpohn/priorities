@@ -99,6 +99,14 @@ def test_ends_and_a_law_without_scatter():
         turned.log_chance_below(-3.0), law.log_chance_above(3.0)[0], rtol=1e-13
     )
 
+    # A constant pixel contributes nothing to a slope away from the atom.
+    def tail(scale):
+        pair = pr.QuadraticLight(jnp.array([[1.0], [0.0]]) * scale)
+        return pair.log_chance_above(jnp.array([1.0, -1.0])).sum()
+
+    expected = stats.chi2.pdf(1, 1) / stats.chi2.sf(1, 1)
+    np.testing.assert_allclose(jax.grad(tail)(1.0), expected, rtol=1e-10)
+
 
 @pytest.mark.medium(reason="slopes of three laws, forward and reverse")
 def test_slopes_are_those_of_the_chance():

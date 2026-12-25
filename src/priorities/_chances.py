@@ -164,6 +164,13 @@ class AbstractSum(AbstractLaw):
         side = jnp.where(above, 1.0, -1.0).astype(x.dtype)
         path = _Path.lay(held, lax.stop_gradient(x), side, width, road, nodes, density)
 
+        # A point mass has no saddle. The support tests supply both
+        # answers, but its unused integral must still have finite tangents.
+        fixed = road.least == road.most
+        path = _Path(
+            jnp.where(fixed, side + 0j, path.s), jnp.where(fixed, 1.0, path.ds)
+        )
+
         def exponent(s):
             log_pole = 0.0 if density else jnp.log(side * s)
             return self._cumulants(s / width) - s * x - log_pole
