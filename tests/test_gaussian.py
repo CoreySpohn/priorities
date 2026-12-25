@@ -789,3 +789,21 @@ def test_a_law_accepts_what_it_draws_when_two_columns_nearly_cancel(apart, tied)
     if tied:
         broken = draws.at[:, 0].add(1e-4 * apart)
         assert np.all(np.isneginf(jax.vmap(law.log_prob)(broken)))
+
+
+def test_a_belief_from_a_covariance_that_has_lost_directions():
+    """Fails if a known, a tied or an equally wide coordinate spoils root or slope."""
+    rows = jnp.array([[2.0, 0.0], [4.0, 0.0], [0.0, 0.0], [0.0, 2.0], [0.0, 2.0]])
+    names, at = tuple("abcde"), jnp.arange(5.0)
+
+    def wide(size):
+        """Two pairs of tied coordinates, one of them as wide as ``size``."""
+        some = rows * jnp.array([size, 1.0])
+        belief = Gaussian.from_covariance(names, at, some @ some.T)
+        return belief.root @ belief.root.T
+
+    value, slope = jax.jvp(wide, (1.0,), (1.0,))
+    np.testing.assert_allclose(value, rows @ rows.T, atol=1e-14)
+    wanted = 2 * np.outer(rows[:, 0], rows[:, 0])
+    np.testing.assert_allclose(slope, wanted, atol=1e-13)
+    assert Gaussian.from_covariance((), jnp.zeros(0), jnp.zeros((0, 0))).names == ()

@@ -50,13 +50,13 @@ PARTS = {
 }
 STATUS = {"INACCURATE", "INVALID_VARIANCE"}
 FUNCTIONS = {
+    "chi_square_sd",
     "pixel_root",
     "to_real",
     "from_real",
     "real_log_prob",
     "correlation",
     "product_correlation",
-    "window_correlation",
 }
 
 

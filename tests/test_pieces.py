@@ -12,7 +12,7 @@ from scipy.integrate import quad
 from scipy.special import gamma, kv
 from test_windows import EDGES, over_time
 
-from priorities import Gaussian, Process
+from priorities import Gaussian, Process, product_correlation
 
 pytestmark = pytest.mark.float64_only(reason="absolute times and drift are 64-bit")
 TAU, SETTLE = (50.0, 700.0, 4000.0), (20.0, 700.0, 90.0)
@@ -152,47 +152,104 @@ def test_modes_with_a_push_in_common():
             Process.from_covariance(("a", "b"), wrong, 1.0)
 
 
-@pytest.mark.medium(reason="nested integrals over time")
-@pytest.mark.parametrize("settle_s", (None, (20.0, 300.0, 90.0)))
-def test_two_modes_against_the_integral_over_time(settle_s):
-    """Fails if noise that is shared, or the order of two modes in time, is wrong.
+def by_hand(law):
+    """Return how the modes now go with the modes a time later, as a function of it.
 
     A push leaves ``exp(-v / tau)`` of itself in a piece after ``v`` seconds, or the
     difference of two exponentials in one that settles. The product of what one push
     leaves in two pieces, summed over all pushes, is their covariance.
     """
-    law = Process(("a", "b", "c"), SIGMA, TAU, settle_s, stir=STIR)
-    unit = STIR / np.linalg.norm(STIR, axis=1)[:, None]
+    one = np.eye(law.tau_s.size)
+    noise, mix = (one if x is None else np.asarray(x) for x in (law.stir, law.mix))
+    noise = noise / np.linalg.norm(noise, axis=1)[:, None]
+    rates, signs = 1 / np.asarray(law.tau_s)[None], np.ones((1, 1))
+    if law.settle_s is not None:
+        rates = np.concatenate((rates, 1 / np.asarray(law.settle_s)[None]))
+        signs = np.array([[1.0, -1.0], [-1.0, 1.0]])
+    # By the rate of the piece now and that of the piece later: (2, 2, now, later).
+    total = rates[:, None, :, None] + rates[None, :, None]
+    pieces = (signs[..., None, None] / total).sum(0) * (noise @ noise.T)
+    gain = np.asarray(law.sigma)[:, None] * mix
+    gain = gain / np.sqrt(np.diag(mix @ _unit(pieces).sum(0) @ mix.T))[:, None]
+    table = np.einsum("jkl,ik,ml->imjl", _unit(pieces), gain, gain)
 
-    def left(k):
-        """Rates and sizes of what a push leaves in one piece, of unit variance."""
-        rates, sizes = [1 / TAU[k]], [1.0]
-        if settle_s is not None:
-            rates, sizes = [1 / TAU[k], 1 / settle_s[k]], [1.0, -1.0]
-        power = sum(
-            a * b / (p + q)
-            for a, p in zip(sizes, rates, strict=True)
-            for b, q in zip(sizes, rates, strict=True)
-        )
-        return [(a / power**0.5, p) for a, p in zip(sizes, rates, strict=True)]
-
-    def related(k, m, lag_s):
-        """Covariance of piece ``k`` now with piece ``m`` a time later."""
+    def at(lag_s):
         if lag_s < 0:
-            return related(m, k, -lag_s)
-        total = sum(
-            a * b / (p + q) * np.exp(-q * lag_s) for a, p in left(k) for b, q in left(m)
-        )
-        return SIGMA[k] * SIGMA[m] * (unit[k] @ unit[m]) * total
+            return at(-lag_s).T
+        return np.sum(table * np.exp(-rates * lag_s), axis=(2, 3))
 
-    found = law.covariance(*EDGES.T)
+    return at
+
+
+def _unit(pieces):
+    """Give each piece a variance of one."""
+    size = np.sqrt(np.diag(pieces.sum(0)))
+    return pieces / np.outer(size, size)
+
+
+SLOWLY = (20.0, 300.0, 90.0)
+"""Settling times that differ from the memories, as two exponentials need them."""
+
+
+@pytest.mark.medium(reason="nested integrals over time")
+@pytest.mark.parametrize("settle_s", (None, SLOWLY))
+def test_two_modes_against_the_integral_over_time(settle_s):
+    """Fails if noise that is shared, or the order of two modes in time, is wrong."""
+    law = Process(("a", "b", "c"), SIGMA, TAU, settle_s, stir=STIR)
+    found, expected = law.covariance(*EDGES.T), by_hand(law)
     size = np.outer(SIGMA, SIGMA)
     for i, j in ((0, 1), (0, 2), (2, 0), (3, 2), (1, 5), (2, 4)):
         for k, m in ((0, 1), (1, 0), (2, 1), (1, 1)):
-            expected = over_time(lambda x, k=k, m=m: related(k, m, x), *EDGES[[i, j]])
+            wanted = over_time(lambda x, k=k, m=m: expected(x)[k, m], *EDGES[[i, j]])
             assert_allclose(
-                found[i, k, j, m], expected, atol=1e-12 * size[k, m], err_msg=f"{i, j}"
+                found[i, k, j, m], wanted, atol=1e-12 * size[k, m], err_msg=f"{i, j}"
             )
+
+
+@pytest.mark.medium(reason="nested integrals over time")
+@pytest.mark.parametrize("settle_s", (None, SLOWLY))
+@pytest.mark.parametrize("stir", (None, STIR), ids=("own noise", "shared noise"))
+def test_products_of_modes_that_share_pieces(settle_s, stir):
+    """Fails if the light of two modes that go together is taken as apart.
+
+    Two modes hold one piece in common. The products of a normal history at two times
+    have the covariance ``R_im R_jn + R_in R_jm``, averaged here over both windows.
+    """
+    law = Process(("a", "b"), SIGMA[:2], TAU, settle_s, MIX, stir)
+    found, expected = law.product_covariance(*EDGES.T), by_hand(law)
+    pairs = ((0, 0), (0, 1), (1, 1))
+    size = np.array([SIGMA[i] * SIGMA[j] for i, j in pairs])
+    for e, f in ((0, 0), (0, 1), (2, 0), (3, 2), (1, 5)):
+        for p, (i, j) in enumerate(pairs):
+            for q, (m, n) in enumerate(pairs):
+                unit = size[p] * size[q]
+
+                def product(lag_s, i=i, j=j, m=m, n=n, unit=unit):
+                    now = expected(lag_s)
+                    # One more, since the rule works to a share of what it finds.
+                    return (now[i, m] * now[j, n] + now[i, n] * now[j, m]) / unit + 1
+
+                wanted = over_time(product, *EDGES[[e, f]]) - 1
+                assert_allclose(
+                    found[e, p, f, q] / unit, wanted, atol=1e-12, err_msg=f"{e, f}"
+                )
+    assert abs(found[0, 0, 0, 2]) > 0.01 * size[0] * size[2]
+
+
+@pytest.mark.parametrize("settle_s", (None, (20.0, 300.0)))
+def test_products_of_modes_that_share_nothing(settle_s):
+    """Fails if two pairs of modes go together that have nothing in common, or a pair
+    has another average than that of its two correlations."""
+    law = Process(("a", "b"), SIGMA[:2], TAU[:2], settle_s)
+    found = np.asarray(law.product_covariance(*EDGES.T))
+    pairs = np.array([(0, 0), (0, 1), (1, 1)])
+    tau_s = law.tau_s[pairs]
+    settle_s = None if settle_s is None else law.settle_s[pairs]
+    alike = product_correlation(tau_s, settle_s, *EDGES.T)
+    for p, (i, j) in enumerate(pairs):
+        power = (SIGMA[i] * SIGMA[j]) ** 2 * (2 if i == j else 1)
+        assert_allclose(found[:, p, :, p], power * alike[p], rtol=1e-13)
+        assert_array_equal(np.delete(found[:, p], p, axis=2), 0.0)
 
 
 @kinds
@@ -295,6 +352,7 @@ def test_a_process_without_modes():
         assert none.path(jax.random.key(0)).window(0.0, 5.0).shape == (0,)
         assert none.sample(jax.random.key(0), [0.0, 5.0]).shape == (2, 0)
         assert none.covariance([0.0, 5.0]).shape == (2, 0, 2, 0)
+        assert none.product_covariance([0.0, 5.0]).shape == (2, 0, 2, 0)
         assert none.correlation(jnp.zeros((3, 2))).shape == (0, 3, 2)
 
 
@@ -331,16 +389,20 @@ def test_mixed_modes_move_with_their_pieces():
 @pytest.mark.parametrize("kind", ("all", "tied"))
 def test_slopes_in_what_makes_a_process(kind):
     """Fails if a slope is lost in a memory, a share or a noise, also of tied modes."""
-    law = make(kind)
+    law, names = make(kind), tuple(range(6))  # two windows, three pairs of modes
 
     @eqx.filter_jit
     def total(law):
         ahead = law.advance(law.stationary(), 100.0, 300.0, "w")
         inside = law.spread(law.stationary(), 300.0)
+        products = law.product_covariance([0.0, 50.0], [90.0, 700.0])
+        products = products.reshape(len(names), -1)
+        light = Gaussian.from_covariance(names, jnp.zeros(len(names)), products)
         parts = (
             ahead.root @ ahead.root.T,
             inside @ inside.T,
             law.covariance([0.0, 50.0], [90.0, 700.0]),
+            light.root @ light.root.T,
         )
         return sum(jnp.sum(jnp.cos(jnp.arange(x.size)) * x.ravel()) for x in parts)
 
