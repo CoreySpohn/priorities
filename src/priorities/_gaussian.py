@@ -26,13 +26,13 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from hwoutils import linalg
+from hwoutils.constants import log_sqrt_2pi
 from hwoutils.leaves import as_float_leaf
 from jax import Array
 from jax.lax import stop_gradient
 from jax.scipy.linalg import solve_triangular
 
 from priorities._law import AbstractLaw
-from priorities._records import _LOG_SQRT_2PI
 
 # Share of a flat direction, at unit scale, above which a coordinate is always open.
 _SHARE_TOL = 1e-8  # tol: algorithm, entry of a unit vector
@@ -209,7 +209,7 @@ class Gaussian(AbstractLaw):
         turned = (turned - stop_gradient(noise)) * scale[order, None]
         _, triangle = _triangularize(turned, turn.T @ unused)
         rank = jnp.sum(jnp.all(unused == 0, axis=0))
-        out = -0.5 * z @ z - _log_volume(triangle) - rank * _LOG_SQRT_2PI
+        out = -0.5 * z @ z - _log_volume(triangle) - rank * log_sqrt_2pi
         return jnp.where(outside, -jnp.inf, out)
 
     def select(self, names) -> "Gaussian":
@@ -377,7 +377,7 @@ class Factor(eqx.Module):
         flat, _ = _flat_directions(rows[:, gone])
         q, r = _triangularize(rows[:, gone], flat)
         volume = _log_volume(r) + jnp.sum(jnp.log(scale[gone]))
-        constant = self.constant + len(lost) * _LOG_SQRT_2PI - volume
+        constant = self.constant + len(lost) * log_sqrt_2pi - volume
         constant = constant + jnp.where(jnp.any(flat != 0), jnp.inf, 0.0)
 
         rest = jnp.column_stack([rows[:, kept], self.rhs])
