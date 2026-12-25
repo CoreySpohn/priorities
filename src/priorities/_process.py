@@ -26,6 +26,7 @@ from priorities._windows import (
     fade,
     fade_between,
     lag_chains,
+    lag_of,
     product_chains,
     window_chains,
 )
@@ -403,7 +404,7 @@ class Process(eqx.Module):
         Returns:
             Correlations, shape ``(M, *lag_s.shape)``.
         """
-        lag = as_float(lag_s)
+        lag = lag_of(lag_s)
         chains = jnp.stack(lag_chains(self._rates(), lag.reshape(-1)))
         rows = self._shares()
         alike = jnp.einsum(

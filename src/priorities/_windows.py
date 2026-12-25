@@ -6,6 +6,8 @@ from itertools import pairwise
 import jax.numpy as jnp
 from jax import Array
 
+from priorities._chances import _refuse
+
 _HALVINGS = 40  # tol: algorithm, a memory may be this many halvings below a window
 # Places in [0, 1] and weights of the rule of Gauss with ten points, one half of each.
 _GAUSS = (
@@ -227,12 +229,23 @@ def forgotten(lag_s: Array, tau_s: Array, settle_s: Array | None = None) -> Arra
     return -jnp.expm1(-b) if a is None else a * b * fade(a, b)
 
 
+def lag_of(lag_s):
+    """Take times between two instants, and refuse known ones that run backwards."""
+    lag = as_float(lag_s)
+    _refuse(lag < 0, "lag_s must be zero or more")
+    return lag
+
+
 def _in_memories(lag_s, tau_s, settle_s):
     """Return a time in settling times, or None without one, and in memories."""
-    lag, tau = as_float(lag_s), as_float(tau_s)
+    lag, tau = lag_of(lag_s), as_float(tau_s)
+    _refuse(~(tau > 0), "tau_s must be above zero")
     shape = tau.shape + (1,) * lag.ndim
-    a = None if settle_s is None else lag / as_float(settle_s).reshape(shape)
-    return a, lag / tau.reshape(shape)
+    if settle_s is None:
+        return None, lag / tau.reshape(shape)
+    settle = as_float(settle_s)
+    _refuse(~(settle > 0), "settle_s must be above zero, or None")
+    return lag / settle.reshape(shape), lag / tau.reshape(shape)
 
 
 def product_chains(one, other, start_s, stop_s):
@@ -293,7 +306,10 @@ def product_correlation(
     Returns:
         Averages, shape ``(..., E, E)``.
     """
-    slow = jnp.moveaxis(1 / as_float(tau_s), -1, 0)[None]
+    tau_s, start_s, stop_s = map(as_float, (tau_s, start_s, stop_s))
+    _refuse(~(tau_s > 0), "tau_s must be above zero")
+    _refuse(~(stop_s >= start_s), "a window ends before it starts")
+    slow = jnp.moveaxis(1 / tau_s, -1, 0)[None]
     if settle_s is None:
         total = product_chains(slow[:, 0], slow[:, 1], start_s, stop_s)[0, 0]
         return total + jnp.swapaxes(total, -1, -2)

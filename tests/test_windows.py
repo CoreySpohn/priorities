@@ -23,7 +23,10 @@ def forgets(tau_s, start, stop):
 
 @pytest.mark.parametrize("settle_s", (None, (700.0, 90.0)))
 def test_a_history_has_these_window_means(settle_s):
-    """Fails if the average differs from the covariance that a drift carries on."""
+    """Fails if the average differs from the covariance that a drift carries on.
+
+    Fails too if a time that runs backwards makes a value more than alike to itself.
+    """
     drift = Process(("a", "b"), [1.0, 1.0], [700.0, jnp.inf], settle_s)
     belief, clock, places = drift.stationary(), 0.0, [0, 1, 2, 4]
     start, stop = (
@@ -35,6 +38,10 @@ def test_a_history_has_these_window_means(settle_s):
     alike = drift.covariance(start, stop)
     lag_s = np.array([0.0, 50.0, 800.0, 9e3])
     found = correlation(lag_s, drift.tau_s, drift.settle_s)
+    with pytest.raises(ValueError, match="lag_s"):  # it would give more than one
+        drift.correlation(-lag_s)
+    with pytest.raises(ValueError, match="ends before"):
+        product_correlation(drift.tau_s, None, stop, start)
     np.testing.assert_allclose(found, drift.correlation(lag_s), rtol=1e-13)
     for k, name in enumerate(drift.names):
         rows = belief.select([f"{i}:{name}" for i in range(len(places))]).root
