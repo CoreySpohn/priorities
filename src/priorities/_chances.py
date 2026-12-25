@@ -167,8 +167,8 @@ class AbstractSum(AbstractLaw):
         # A point mass has no saddle. The support tests supply both
         # answers, but its unused integral must still have finite tangents.
         fixed = road.least == road.most
-        path = _Path(
-            jnp.where(fixed, side + 0j, path.s), jnp.where(fixed, 1.0, path.ds)
+        path = path._replace(
+            s=jnp.where(fixed, side + 0j, path.s), ds=jnp.where(fixed, 1.0, path.ds)
         )
 
         def exponent(s):
