@@ -46,12 +46,19 @@ PLACES, WEIGHTS = zip(*_panels(), strict=True)
 
 
 def _ascending(rates):
-    """Put arrays in order, place by place. Slopes stay right where two are equal."""
+    """Put arrays in order, place by place.
+
+    Where two are equal one of them is the lower one, for the derivatives as well. What
+    takes them does not hang on their order, so all of its derivatives stay right. A
+    minimum would share a derivative between the two, which is wrong from the second on.
+    """
     rates = list(rates)
     for last in range(len(rates) - 1, 0, -1):
         for i in range(last):
             low, high = rates[i], rates[i + 1]
-            rates[i], rates[i + 1] = jnp.minimum(low, high), jnp.maximum(low, high)
+            turned = low > high
+            rates[i] = jnp.where(turned, high, low)
+            rates[i + 1] = jnp.where(turned, low, high)
     return rates
 
 

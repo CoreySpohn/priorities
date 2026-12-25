@@ -146,6 +146,18 @@ def test_fades_against_many_digits():
         assert fade(*jnp.zeros((count, 1)))[0] == 1 / factorial(count)
 
 
+@pytest.mark.parametrize("rate", (0.3, 2.0))
+def test_second_slopes_at_equal_rates(rate):
+    """Fails if the second derivative in one of two equal rates is shared by both.
+
+    The mean of ``exp(-(a * u + b * (1 - u)))`` over ``u`` has the second derivatives
+    ``exp(-a) / 3`` in one rate and ``exp(-a) / 6`` in both, where they are equal.
+    """
+    found = jax.hessian(lambda rates: fade_between(*rates))(jnp.array([rate, rate]))
+    wanted = np.exp(-rate) * np.array([[1 / 3, 1 / 6], [1 / 6, 1 / 3]])
+    np.testing.assert_allclose(found, wanted, rtol=1e-13)
+
+
 # Two that touch, one across both, an instant in it, an instant at its end, one far off.
 EDGES = [(0.0, 900.0), (900.0, 1500.0), (700.0, 2700.0), (2e3, 2e3), (2.7e3, 2.7e3)]
 EDGES = np.array([*EDGES, (90000.0, 90060.0)])
