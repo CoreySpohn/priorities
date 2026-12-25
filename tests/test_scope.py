@@ -57,7 +57,6 @@ FUNCTIONS = {
     "real_log_prob",
     "correlation",
     "product_correlation",
-    "window_correlation",
 }
 
 

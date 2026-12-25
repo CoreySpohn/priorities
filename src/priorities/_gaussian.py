@@ -27,6 +27,7 @@ import jax
 import jax.numpy as jnp
 from hwoutils import linalg
 from hwoutils.leaves import as_float_leaf
+from hwoutils.numerics import safe_sqrt
 from jax import Array
 from jax.lax import stop_gradient
 from jax.scipy.linalg import solve_triangular
@@ -118,6 +119,20 @@ def _compress(columns):
     return q.T @ columns
 
 
+def _root_of(matrix):
+    """Return a square root of a covariance, which may have flat directions.
+
+    They are filled in only for the solve, so tied and constant modes have a finite
+    derivative and get no extra variance.
+    """
+    scale = safe_sqrt(jnp.diag(matrix))
+    scale = jnp.where(scale == 0, 1.0, scale)
+    corr = matrix / jnp.outer(scale, scale)
+    flat, _ = _flat_directions(corr)
+    factor = jnp.linalg.cholesky(corr + flat @ flat.T)
+    return scale[:, None] * solve_triangular(factor, corr, lower=True).T
+
+
 def _log_volume(triangle):
     return jnp.sum(jnp.log(jnp.abs(jnp.diagonal(triangle))))
 
@@ -150,6 +165,22 @@ class Gaussian(AbstractLaw):
         if self.root.ndim != 2:
             raise ValueError(f"root must be (n, r), got {self.root.shape}")
         _check_names(self.names, self.mean.shape, self.root.shape[:1])
+
+    @classmethod
+    def from_covariance(
+        cls, names: tuple[str, ...], mean: Array, covariance: Array
+    ) -> "Gaussian":
+        """Make a belief from its covariance.
+
+        Coordinates may be known, tied to each other or as wide as each other, and the
+        derivative of the covariance is right in all of these cases.
+
+        Args:
+            names: The coordinates, in order.
+            mean: Means, shape ``(n,)``.
+            covariance: Symmetric, without a negative direction, shape ``(n, n)``.
+        """
+        return cls(names, mean, _root_of(as_float_leaf(covariance)))
 
     def sample(self, key: Array) -> Array:
         """Draw one value of every coordinate.

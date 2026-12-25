@@ -213,8 +213,10 @@ two_paces = pr.Process(("focus",), [0.5], [600.0, 36000.0], mix=[[1.0, 2.0]])
 assert two_paces.states == ("focus", "piece:0", "piece:1")
 ```
 
-Light is quadratic in a field. `product_correlation` averages the product of two such
-correlations over windows, which is what the light of a drift needs.
+Light is quadratic in a field, so the light of a drift is made of products of two modes.
+`law.product_covariance(start_s, stop_s)` says how their means over windows go together, also
+for modes that share a piece or a noise. `product_correlation` is the same for two single
+pieces of size one.
 
 ## Exposures that share unknowns
 

@@ -41,11 +41,7 @@ from priorities._set import (
     chi_square_sd,
 )
 from priorities._transform import from_real, real_log_prob, to_real
-from priorities._windows import (
-    correlation,
-    product_correlation,
-    window_correlation,
-)
+from priorities._windows import correlation, product_correlation
 
 __all__ = [
     "INACCURATE",
@@ -80,5 +76,4 @@ __all__ = [
     "product_correlation",
     "real_log_prob",
     "to_real",
-    "window_correlation",
 ]
