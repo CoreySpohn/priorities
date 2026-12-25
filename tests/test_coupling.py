@@ -253,6 +253,12 @@ def test_a_level_alone():
         np.testing.assert_allclose(got, want, 0, 1e-10)
 
 
+def test_an_alternating_offset_is_positive_at_the_first_column():
+    """Fails if the sign is turned. A density cannot tell, but an image of it can."""
+    images = ReadOffsets([0.0], [0.0], [2.0]).images(jnp.eye(6)[:, 5:], (2, 3))
+    np.testing.assert_array_equal(images[0, ..., 0], [[2.0, -2.0, 2.0]] * 2)
+
+
 def test_the_stated_error_covers_the_true_one():
     """The error is stated one to five times too large, or the score is refused.
 
