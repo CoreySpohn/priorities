@@ -45,6 +45,8 @@ _IMAGE_LINKS = 4
 _REFINEMENTS = 2
 # Pixels whitened or solved for at a time. More of them take more memory, not less time.
 _BATCH = 1_000_000
+# Rows of a matrix that is small enough to be inverted as a whole.
+_BLOCK = 2048
 # Random draws in an estimate of the error of the log volume.
 _DRAWS = 4
 # Square of the sine of an angle below which a direction lies in the span of others.
@@ -728,8 +730,19 @@ class _GrainRoot(_DenseRoot):
         self.inner, self.image = inner, image
         matrix = self._read_coupled() if inner.coupled else self._read()
         # It is symmetric but for rounding, and to make it so would take a copy of it.
-        self.factor = jax.lax.linalg.cholesky(matrix[None], symmetrize_input=False)
-        self.constant, self.error = self._constant(), inner.error
+        factor = jax.lax.linalg.cholesky(stop_gradient(matrix), symmetrize_input=False)
+        self.factor, self.error = factor[None], inner.error
+        self.constant = inner.constant - _half_log_volume(matrix, factor)
+
+    def _best(self, images, more=0.0):
+        """Return the best unknowns, with a slope that needs no slope of the factor."""
+
+        def matrix(values):
+            return values + self._collect(self.inner.solve(self._light(values)))
+
+        seen, best = self._collect(images) + more, super()._best
+        solve = lambda _, seen: best(jnp.zeros_like(images), seen)  # noqa: E731
+        return jax.lax.custom_linear_solve(matrix, seen, solve, symmetric=True)
 
     def _read(self):
         """Return the matrix where nothing but offsets links pixels."""
@@ -782,6 +795,46 @@ class _GrainRoot(_DenseRoot):
         while isinstance(root, _DenseRoot):
             root = root.inner
         return root.noise.kernel if root.coupled else None
+
+
+@jax.custom_jvp
+def _half_log_volume(matrix, factor):
+    """Return half the log determinant of a matrix, which has this Cholesky factor.
+
+    Its slope is half of the inverse. JAX would take it through the factor, and need
+    twice the time and twice the memory for the slope of a score.
+    """
+    return jnp.sum(jnp.log(jnp.diagonal(factor)))
+
+
+@_half_log_volume.defjvp
+def _slope_of_volume(primals, tangents):
+    return _half_log_volume(*primals), jnp.vdot(_inverse(*primals), tangents[0]) / 2
+
+
+@jax.custom_jvp
+def _inverse(matrix, factor):
+    """Return the inverse of a matrix, which has this Cholesky factor."""
+    return _inverse_by_halves(factor)
+
+
+@_inverse.defjvp
+def _slope_of_inverse(primals, tangents):
+    inverse = _inverse(*primals)
+    return inverse, -inverse @ tangents[0] @ inverse
+
+
+def _inverse_by_halves(factor):
+    """Return the inverse of ``L L^T``, for a third of the work of solving for it."""
+    size, half = len(factor), len(factor) // 2
+    if size <= _BLOCK:
+        return cho_solve((factor, True), jnp.eye(size, dtype=factor.dtype))
+    first, below = factor[:half, :half], factor[half:, :half]
+    last = _inverse_by_halves(factor[half:, half:])
+    across = solve_triangular(first, below.T, lower=True, trans=1).T
+    seen = last @ across
+    first = _inverse_by_halves(first) + across.T @ seen
+    return jnp.block([[first, -seen.T], [-seen, last]])
 
 
 def _read_offsets(inner, offsets, reach, linked):
