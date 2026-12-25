@@ -109,4 +109,5 @@ library = "priorities"
 [tool.ineedvalidation.defaults]
 "tests/test_reference.py" = { case = "unit-distributions", evidence = "cross-code-benchmark" }
 "tests/test_contract.py" = { case = "unit-distributions", evidence = "code-verification" }
+"tests/test_chances.py" = { case = "unit-distributions", evidence = "code-verification" }
 "tests/test_gradients.py" = { case = "unit-distributions", evidence = "code-verification" }
