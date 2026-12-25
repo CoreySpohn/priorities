@@ -290,6 +290,18 @@ class Mixture(AbstractDistribution):
     component_distribution: AbstractDistribution
     has_icdf: ClassVar[bool] = False
 
+    def __check_init__(self):
+        """Refuse a number of weights that is not that of the components."""
+        low, _ = self.component_distribution.support()
+        batch = low.shape[: low.ndim - self.event_dim]
+        weights = self.mixing_logits.shape
+        # One weight would count for every component, and the density for more than one.
+        if not weights or weights[-1:] != batch[-1:]:
+            raise ValueError(
+                f"a mixture needs one weight for each component, got weights {weights} "
+                f"for components {batch}"
+            )
+
     @property
     def event_dim(self) -> int:
         """Event rank of the components."""

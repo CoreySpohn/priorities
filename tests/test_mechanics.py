@@ -40,7 +40,8 @@ def test_value_shape_is_sample_then_batch_then_event():
     """Shapes follow sample + batch + event, with batch the parameter broadcast.
 
     Fails if a record drops a parameter axis, orders the axes differently or
-    places the mixture component axis anywhere but last in the batch.
+    places the mixture component axis anywhere but last in the batch. Fails also if
+    one weight counts for all components, where the density adds up to their number.
     """
     key = jax.random.key(0)
     normal = pr.Normal(jnp.zeros((3, 1)), jnp.ones(4))
@@ -63,6 +64,8 @@ def test_value_shape_is_sample_then_batch_then_event():
     stacked = pr.Mixture(jnp.zeros(4), event)
     assert stacked.sample(key, (2,)).shape == (2, 3)
     assert stacked.log_prob(jnp.zeros((2, 3))).shape == (2,)
+    with pytest.raises(ValueError, match="one weight for each"):
+        pr.Mixture(jnp.zeros(1), event)
 
 
 def test_batched_parameters_equal_a_map_over_dists():
