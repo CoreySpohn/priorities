@@ -173,3 +173,23 @@ def test_from_real_lands_in_the_support(name, dists, precision, x):
     assert bool((value >= low) & (value <= high)) and bool(jnp.isfinite(log_volume))
     again, _ = pr.from_real(dist, pr.to_real(dist, value))
     np.testing.assert_allclose(again, value, rtol=1e-12, atol=0)
+
+
+def test_infinite_cuts_preserve_the_open_ends(dists, precision):
+    """Fails if an explicit infinity makes a finite coordinate map to NaN.
+
+    Compare with the same one-sided and uncut laws. Allow eight roundings
+    of the real coordinate for exp and log.
+    """
+    base = dists["normal"]
+    cuts = pr.TruncatedDistribution(
+        base, jnp.array([-jnp.inf, 0.0, -jnp.inf]), jnp.array([2.0, jnp.inf, jnp.inf])
+    )
+    x = jnp.array([0.25, 0.25, 0.25])
+    expected = jnp.array([2 - jnp.exp(x[0]), jnp.exp(x[1]), x[2]])
+    value, volume = pr.from_real(cuts, x)
+    np.testing.assert_array_equal(value, expected)
+    np.testing.assert_array_equal(volume, [0.25, 0.25, 0.0])
+    np.testing.assert_allclose(
+        pr.to_real(cuts, value), x, rtol=0, atol=float(ulps(8, precision.type(1)))
+    )

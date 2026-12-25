@@ -16,7 +16,7 @@ def _check_bounds(dist: AbstractDistribution) -> str:
 def to_real(dist: AbstractDistribution, value: Array) -> Array:
     """Map a value in the support of ``dist`` to unconstrained coordinates.
 
-    The transform follows ``dist.bounds``: identity for ``"real"``,
+    Explicit infinite cuts leave that side open. Use identity for ``"real"``,
     ``log(value - low)`` for ``"lower"``, ``log(high - value)`` for
     ``"upper"`` and the logit of the fractional position for ``"interval"``.
     It is elementwise, also for a distribution with an event axis.
@@ -33,11 +33,10 @@ def to_real(dist: AbstractDistribution, value: Array) -> Array:
     low, high = dist.support()
     if bounds == "real":
         return value
-    if bounds == "lower":
-        return jnp.log(value - low)
-    if bounds == "upper":
-        return jnp.log(high - value)
-    return jnp.log(value - low) - jnp.log(high - value)
+    lower, upper = ~jnp.isneginf(low), ~jnp.isposinf(high)
+    left = jnp.log(jnp.where(lower, value - low, 1.0))
+    right = jnp.log(jnp.where(upper, high - value, 1.0))
+    return jnp.where(lower, left - right, jnp.where(upper, right, value))
 
 
 def from_real(dist: AbstractDistribution, x: Array) -> tuple[Array, Array]:
@@ -61,14 +60,15 @@ def from_real(dist: AbstractDistribution, x: Array) -> tuple[Array, Array]:
     low, high = dist.support()
     if bounds == "real":
         value, log_volume = x, jnp.zeros_like(x)
-    elif bounds == "lower":
-        value, log_volume = low + jnp.exp(x), x
-    elif bounds == "upper":
-        value, log_volume = high - jnp.exp(x), x
     else:
-        width = high - low
-        value = low + width * jax.nn.sigmoid(x)
-        log_volume = jnp.log(width) + jax.nn.log_sigmoid(x) + jax.nn.log_sigmoid(-x)
+        lower, upper = ~jnp.isneginf(low), ~jnp.isposinf(high)
+        both = lower & upper
+        width = jnp.where(both, high - low, 1.0)
+        step = jnp.exp(jnp.where(lower ^ upper, x, 0.0))
+        single = jnp.where(lower, low + step, jnp.where(upper, high - step, x))
+        value = jnp.where(both, low + width * jax.nn.sigmoid(x), single)
+        volume = jnp.log(width) + jax.nn.log_sigmoid(x) + jax.nn.log_sigmoid(-x)
+        log_volume = jnp.where(both, volume, jnp.where(lower | upper, x, 0.0))
     log_volume = jnp.broadcast_to(log_volume, value.shape)
     return value, log_volume.sum(-1) if dist.event_dim else log_volume
 
