@@ -423,7 +423,8 @@ class WeightedCounts(AbstractSum):
     It is ``offset + sum(weights * (count + read_e * z))``. The counts are Poisson with
     the means ``mean_e``, and ``z`` is standard normal. The sum of many counts is nearly
     normal, and that of few is not: a filter that finds 45 electrons under the image of
-    a planet passes 5 of its standard deviations 14 times as often as a normal law says.
+    a planet passes 5 of its standard deviations 14 to 20 times as often as a normal law
+    says, more often the narrower the image is.
 
     **It needs read noise.** Without any, the values are a set of points and no density,
     and it is refused. Give a sum of whole numbers to ``jax.scipy.stats.poisson``.
