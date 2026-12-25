@@ -38,7 +38,16 @@ RECORDS = {
 }
 LAWS = {"AbstractLaw", "AbstractDistribution", "Gaussian", "GroupedLaw", "SetLaw"}
 # What a law is built from or returns.
-PARTS = {"Factor", "GridNoise", "Path", "Process", "ReadOffsets", "Scored"}
+PARTS = {
+    "Factor",
+    "Grain",
+    "GridNoise",
+    "Path",
+    "Patterns",
+    "Process",
+    "ReadOffsets",
+    "Scored",
+}
 STATUS = {"INACCURATE", "INVALID_VARIANCE"}
 FUNCTIONS = {
     "pixel_root",
