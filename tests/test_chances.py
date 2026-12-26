@@ -215,7 +215,9 @@ def test_few_kinds_of_counts_stand_for_many():
     """Fails if the condensed law loses a part of its variance, skew, mean or slopes.
 
     Two counts with 200 random weights of both signs, so that a sum of 4 kinds has to
-    stand for a real spread. tol: judged, 5 percent of a chance is 0.01 of a sigma.
+    stand for a real spread. It keeps nine cumulants, and with so few counts the chances
+    still move: by up to 0.21 in the log at six sigma over 60 draws of the weights. tol:
+    statistical, 0.25 there is 0.04 of a sigma.
     """
     rng = np.random.default_rng(0)
     weights = rng.normal(0.3, 1.0, 200)
@@ -224,9 +226,12 @@ def test_few_kinds_of_counts_stand_for_many():
     assert few.weights.shape == (5,)
     np.testing.assert_allclose(few.mean, law.mean, rtol=1e-12)
     np.testing.assert_allclose(few.variance, law.variance, rtol=1e-12)
+    for k in range(3, 10):
+        told, due = (one.mean_e @ one.weights**k for one in (few, law))
+        np.testing.assert_allclose(told, due, rtol=1e-9)
     values = law.mean + jnp.array([-6.0, 1.0, 6.0]) * jnp.sqrt(law.variance)
     with_many = law.log_chance_above(values, 256)
-    np.testing.assert_allclose(few.log_chance_above(values, 256), with_many, atol=0.05)
+    np.testing.assert_allclose(few.log_chance_above(values, 256), with_many, atol=0.25)
     # Weights that cancel leave noise without a skew, and one kind takes all of it.
     even = pr.WeightedCounts([1.0, -1.0], [3.0, 3.0], 0.1).condensed(1)
     np.testing.assert_allclose(even.log_chance_above(0.0), np.log(0.5), rtol=1e-12)

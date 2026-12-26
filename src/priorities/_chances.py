@@ -504,7 +504,8 @@ class WeightedCounts(AbstractSum):
         Some kinds of counts stand for all of them. They are the places and weights of
         the rule of Gauss for the variance over the weights (Golub and Welsch 1969), so
         the first ``2 * groups + 1`` cumulants stay as they are. A map of filters over
-        many pixels then takes the room of a few pixels.
+        many pixels then takes the room of a few pixels. With as few as two counts in
+        all, four kinds move a chance at six sigma by up to a fifth of it.
 
         Args:
             groups: Kinds of counts. One more part holds the read noise.
