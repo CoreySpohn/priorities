@@ -215,9 +215,10 @@ def test_few_kinds_of_counts_stand_for_many():
     """Fails if the condensed law loses a part of its variance, skew, mean or slopes.
 
     Two counts with 200 random weights of both signs, so that a sum of 4 kinds has to
-    stand for a real spread. It keeps nine cumulants, and with so few counts the chances
-    still move: by up to 0.21 in the log at six sigma over 60 draws of the weights. tol:
-    statistical, 0.25 there is 0.04 of a sigma.
+    stand for a real spread. It keeps nine cumulants. At six sigma the largest
+    absolute log change in the first 60 draws was 0.21. Draw 75 gave a 28 percent
+    increase (0.247 in the log). The 0.25 tolerance allows about 0.04 sigma in
+    a Gaussian tail at that level. It is an accuracy target for this example.
     """
     rng = np.random.default_rng(0)
     weights = rng.normal(0.3, 1.0, 200)
