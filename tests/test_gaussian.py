@@ -793,7 +793,8 @@ def test_a_law_accepts_what_it_draws_when_two_columns_nearly_cancel(apart, tied)
     steps = np.linalg.lstsq(root, (np.asarray(draws) - 3.0).T, rcond=None)[0]
     area = np.linalg.svd(root, compute_uv=False).prod()
     expected = -np.log(2 * np.pi * area) - 0.5 * np.sum(steps**2, axis=0)
-    np.testing.assert_allclose(density, expected, rtol=0, atol=1e-14 / apart)
+    # Processors round differently: up to 1.004e-14 / apart was seen.
+    np.testing.assert_allclose(density, expected, rtol=0, atol=3e-14 / apart)
     if tied:
         broken = draws.at[:, 0].add(1e-4 * apart)
         assert np.all(np.isneginf(jax.vmap(law.log_prob)(broken)))
