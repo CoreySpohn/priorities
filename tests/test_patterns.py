@@ -317,6 +317,7 @@ def test_a_grain_of_a_stated_width_falls_as_a_normal_curve():
         Grain.from_width(0.0)
 
 
+@pytest.mark.medium(reason="slopes of slopes through both kinds of roots")
 @pytest.mark.parametrize(
     "terms", ["loads grain any alone free offsets", "loads grain alone kernel"]
 )
@@ -324,7 +325,8 @@ def test_a_derivative_in_the_size_follows_the_dense_law(terms):
     """The slope of the log density along other sizes and noise is that of numpy.
 
     So are the slopes of the belief and of a solve, which go through a root that may be
-    turned. Fails if one of its two factors is not followed, or the sign is another.
+    turned. Fails if one of its two factors is not followed, or the sign is another. The
+    slope of a slope fails if it takes the factor for a constant.
     """
     case = make(terms)
     more = np.random.default_rng(3).normal(size=case["size"].shape)
@@ -349,10 +351,11 @@ def test_a_derivative_in_the_size_follows_the_dense_law(terms):
 
     step = 1e-3
     slope = (wanted(step) - wanted(-step)) / (2 * step)
-    np.testing.assert_allclose(jax.jacrev(said)(0.0), slope, rtol=1e-5)
-    np.testing.assert_allclose(jax.jacfwd(said)(0.0), slope, rtol=1e-5)
+    back = jax.jacrev(said)
+    for found in (jax.jit(back)(0.0), jax.jit(jax.jacfwd(said))(0.0)):
+        np.testing.assert_allclose(found, slope, rtol=1e-5)
     curved = (wanted(step) - 2 * wanted(0.0) + wanted(-step)) / step**2
-    again = jax.jacfwd(jax.jacrev(said))(0.0)
+    again = jax.jit(jax.jacfwd(back))(0.0)
     np.testing.assert_allclose(again, curved, rtol=1e-3)
 
 

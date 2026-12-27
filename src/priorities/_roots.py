@@ -890,49 +890,51 @@ def _apply(system, values):
     return jnp.einsum("nkyx,rkyx->nyxr", sizes, seen).reshape(values.shape)
 
 
-@eqx.filter_custom_jvp
 def _divide(system, factor, values):
-    """Divide values by the factor of ``B = 1 + R K R^T``.
-
-    A root of ``B`` may be turned, and what is asked of it does not depend on that. So
-    its slope is that of the root ``C (1 + C^-1 dB C^-T / 2)``, for the lower ``C``: it
-    needs no slope of the factor, and no other matrix than what is at hand.
-    """
-    return solve_triangular(factor, values, lower=True)
+    """Divide values by a root of ``B = 1 + R K R^T`` that starts as this factor."""
+    return _solve_root(system, factor, values, transposed=False)
 
 
-@_divide.def_jvp
-def _slope_of_divide(primals, tangents):
-    system, factor, _ = primals
-    seen = _divide(*primals)
-    back = _divide_transposed(system, factor, seen)
-    change = _change(system, tangents[0], back)
-    more = change if tangents[2] is None else tangents[2] + change
-    return seen, _divide(system, factor, more)
-
-
-@eqx.filter_custom_jvp
 def _divide_transposed(system, factor, values):
-    """Divide values by the transpose of the factor, with a slope as :func:`_divide`."""
-    return solve_triangular(factor, values, lower=True, trans=1)
+    """Divide values by the transpose of the root of :func:`_divide`."""
+    return _solve_root(system, factor, values, transposed=True)
 
 
-@_divide_transposed.def_jvp
-def _slope_of_divide_transposed(primals, tangents):
-    system, factor, _ = primals
-    seen = _divide_transposed(*primals)
-    change = _change(system, tangents[0], seen)
-    change = _divide(system, factor, change)
-    more = change if tangents[2] is None else tangents[2] + change
-    return seen, _divide_transposed(system, factor, more)
+def _solve_root(system, factor, values, *, transposed):
+    """Divide by a root of ``B`` or by its transpose, with slopes in ``B``.
 
+    A root may be turned, and what is asked of it does not depend on that. So this is
+    ``C sqrt(1 + D)`` with the lower ``C`` of a ``B`` that stays, and ``D = C^-1 dB
+    C^-T`` for what ``B`` has more. ``D`` is zero, and only a slope reads it. The slope
+    then needs none of the factor, and no other matrix than what is at hand. The root is
+    written to the third order, so three slopes in a row are right.
+    """
+    still = stop_gradient(system)
+    lower = lambda x: solve_triangular(factor, x, lower=True)  # noqa: E731
+    upper = lambda x: solve_triangular(factor, x, lower=True, trans=1)  # noqa: E731
 
-def _change(system, tangent, values):
-    """Return minus half of what a change of ``B`` makes of some values."""
-    if not jax.tree.leaves(tangent):
-        return 0.0
-    _, change = eqx.filter_jvp(lambda x: _apply(x, values), (system,), (tangent,))
-    return -0.5 * change
+    def more(x):
+        seen = upper(x)
+        return lower(_apply(system, seen) - _apply(still, seen))
+
+    def grown(x):
+        first = more(x)
+        second = more(first)
+        return x + first / 2 - second / 8 + more(second) / 16
+
+    if transposed:
+        return jax.lax.custom_linear_solve(
+            lambda x: grown(factor.T @ x),
+            values,
+            lambda _, b: upper(b),
+            lambda _, b: lower(b),
+        )
+    return jax.lax.custom_linear_solve(
+        lambda x: factor @ grown(x),
+        values,
+        lambda _, b: lower(b),
+        lambda _, b: upper(b),
+    )
 
 
 def _factor(matrix):
@@ -943,14 +945,29 @@ def _factor(matrix):
 
 @jax.custom_jvp
 def _lower(matrix, factor):
-    """Return a root of a matrix, which has this factor, with a slope as `_divide`."""
+    """Return a root of a matrix, which has this factor. Its slope is ``dB C^-T / 2``.
+
+    So a slope turns the root, which nothing that is asked of it depends on.
+    """
     return factor
 
 
 @_lower.defjvp
 def _slope_of_lower(primals, tangents):
-    root = _lower(*primals)
-    return root, solve_triangular(root, tangents[0], lower=True).T / 2
+    return _lower(*primals), tangents[0] @ _upper_inverse(*primals) / 2
+
+
+@jax.custom_jvp
+def _upper_inverse(matrix, factor):
+    """Return the inverse of the transpose of the root of :func:`_lower`."""
+    unit = jnp.eye(len(factor), dtype=factor.dtype)
+    return solve_triangular(factor, unit, lower=True, trans=1)
+
+
+@_upper_inverse.defjvp
+def _slope_of_upper_inverse(primals, tangents):
+    inverse = _upper_inverse(*primals)
+    return inverse, -inverse @ (inverse.T @ tangents[0] @ inverse) / 2
 
 
 @jax.custom_jvp

@@ -84,7 +84,7 @@ class Grain(AbstractGrain):
             raise ValueError(f"the table of a grain must be odd by odd, got {shape}")
         if is_concrete(self.alike):
             with jax.ensure_compile_time_eval():
-                power = jnp.fft.rfft2(jnp.fft.ifftshift(self.alike)).real
+                power = _spectrum(self.alike, [2 * size for size in shape])
                 itself = self.alike[shape[0] // 2, shape[1] // 2]
                 sound = (itself > 0) & (power.min() >= -_LACKS * power.max())
             if not sound:
@@ -109,6 +109,13 @@ class Grain(AbstractGrain):
     def on(self, frame: tuple[int, int]) -> "_Steps":
         """Return the correlation of the pixels of a frame ``(ny, nx)``."""
         return _Steps(self.alike, tuple(frame))
+
+
+def _spectrum(alike, grid) -> Array:
+    """Return the spectrum of a table by the step, with zeros around it on a grid."""
+    ends = [(0, n - size) for n, size in zip(grid, alike.shape, strict=True)]
+    middle = [-(size // 2) for size in alike.shape]
+    return jnp.fft.rfft2(jnp.roll(jnp.pad(alike, ends), middle, (0, 1))).real
 
 
 class TabulatedGrain(AbstractGrain):
@@ -145,9 +152,7 @@ class _Steps(AbstractLinks):
         self.grid = tuple(
             _fast_size(max(n, r + 1) + r) for n, r in zip(frame, reach, strict=True)
         )
-        ends = [(0, n - size) for n, size in zip(self.grid, alike.shape, strict=True)]
-        around = jnp.roll(jnp.pad(alike, ends), [-r for r in reach], (0, 1))
-        power = jnp.maximum(jnp.fft.rfft2(around).real, 0.0)
+        power = jnp.maximum(_spectrum(alike, self.grid), 0.0)
         table = jnp.fft.irfft2(power, self.grid)
         self.power = power / table[0, 0]
         y, x = (jnp.arange(1 - n, n) % m for n, m in zip(frame, self.grid, strict=True))
@@ -531,6 +536,8 @@ class Patterns(eqx.Module):
 
         Nothing says how large a pattern of unknown size is, so a draw holds none.
         """
+        if self.limits is not None:
+            key, other = jax.random.split(key)
         count = 1 if self.loads is None else self.loads.shape[1]
         links, frame = self.links(), self.size.shape[1:]
         if links is None:
@@ -541,7 +548,7 @@ class Patterns(eqx.Module):
         if self.limits is None:
             return light
         shape = self.limits.shape[1:]
-        more = jax.random.normal(jax.random.fold_in(key, 1), shape, self.size.dtype)
+        more = jax.random.normal(other, shape, self.size.dtype)
         return light + jnp.einsum("euyx,uyx->eyx", self.limits, more)
 
 
