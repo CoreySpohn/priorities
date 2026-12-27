@@ -244,9 +244,9 @@ def test_another_mean_is_scored_with_the_same_factorization():
     np.testing.assert_allclose(again.belief.mean, anew.belief.mean, rtol=1e-11)
 
 
-def test_a_law_may_have_no_shared_value():
+@pytest.mark.parametrize("terms", ["loads grain free offsets", "loads grain kernel"])
+def test_a_law_may_have_no_shared_value(terms):
     """A value that does nothing is none. Fails if no columns have no shape."""
-    terms = "loads grain free offsets"
     case = make(terms)
     case["response"] = np.zeros_like(case["response"])
     law = build(case, terms)
@@ -283,9 +283,9 @@ def test_draws_have_the_covariance_of_the_law(terms):
 def test_no_sum_over_pixels_varies_more_than_in_the_limit():
     """Fails if light alone in each pixel, as large as ``most`` says, can be too small.
 
-    The largest variance of any sum over the pixels of a pattern is 1.02 times that of
-    the best limit that one number for all pixels can give. The parts differ from pixel
-    to pixel, so a limit that takes the mean of their sizes is too small somewhere.
+    The covariance of the limit less that of the pattern then has a negative value. The
+    parts differ from pixel to pixel, so a limit that takes the mean of their sizes is
+    too small somewhere. It also fails if the limit is far larger than it has to be.
     """
     terms = "grain alone"
     case = make(terms)
@@ -293,6 +293,28 @@ def test_no_sum_over_pixels_varies_more_than_in_the_limit():
     links, most = maps(case, terms)[1], np.ravel(build(case, terms).image.most())
     left = np.linalg.eigvalsh(np.diag(most**2) - links)
     assert left[0] > -1e-12 and most.min() < 1.01 and left[0] < 0.5
+
+
+@pytest.mark.parametrize("terms", ["loads grain any alone", "loads grain any kernel"])
+def test_a_pixel_that_nobody_reads_may_hold_anything(terms):
+    """Fails if a part that is no number there spoils the pixels around it."""
+    case = make(terms)
+    case["status"][:, 0, 0] = BAD
+    if "kernel" in terms:  # its charge reaches others, so it is one behind the rim
+        case["kernel"] = np.eye(3)[1:2].T @ np.eye(3)[1:2]
+    known = build(case, terms).given(case["data"], case["status"]).log_prob
+    at = (..., 1, 1) if "kernel" in terms else (..., 0, 0)
+    case["size"][at] = case["parts"][at] = np.nan
+    found = build(case, terms).given(case["data"], case["status"]).log_prob
+    np.testing.assert_allclose(found, known, rtol=1e-13)
+
+
+def test_a_grain_of_a_stated_width_falls_as_a_normal_curve():
+    """Fails if the width is that of a kernel, whose light goes together 1.4 as far."""
+    links = Grain.from_width(1.5).on((3, 4))
+    np.testing.assert_allclose(links.between((1, -2)), np.exp(-5 / 2 / 1.5**2), 1e-7)
+    with pytest.raises(ValueError, match="needs a width above 0"):
+        Grain.from_width(0.0)
 
 
 @pytest.mark.parametrize(

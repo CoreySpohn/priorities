@@ -760,7 +760,7 @@ class _PatternRoot(_DenseRoot):
         """Apply a root of the links to each pattern of ``(M, ny, nx, n)``."""
         if root is None:
             return values
-        flat = values.reshape(len(values), -1, values.shape[-1])
+        flat = values.reshape(len(values), len(root), -1)
         return jnp.einsum("pq,mqn->mpn", root, flat).reshape(values.shape)
 
     def _images(self, values):
@@ -772,7 +772,7 @@ class _PatternRoot(_DenseRoot):
         images = couple_transposed(images, self._kernel, self.image.size.shape[1:])
         root = None if self.links is None else self.links.T
         seen = self._spread(self.image.collect(images), root)
-        return seen.reshape(1, -1, images.shape[-1])
+        return seen.reshape(1, math.prod(self._unknowns), -1)
 
     @property
     def _kernel(self):
@@ -825,7 +825,7 @@ class _LinkedRoot(eqx.Module):
     def _through(self, images, divide):
         """Change the part of whitened images that the patterns can make."""
         seen = jnp.einsum("eyxm,eyxn->myxn", self.columns, images)
-        flat = seen.reshape(-1, seen.shape[-1])
+        flat = seen.reshape(len(self.factor), -1)
         change = divide((self.links, self.sizes), self.factor, flat) - flat
         change = change.reshape(seen.shape)
         return images + jnp.einsum("eyxm,myxn->eyxn", self.columns, change)

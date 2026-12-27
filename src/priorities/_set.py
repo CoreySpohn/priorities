@@ -419,7 +419,7 @@ class SetLaw(AbstractLaw):
         """
         noise, image = self.noise, self.image
         if image is not None and noise.kernel is None:
-            image = replace(image, size=jnp.where(used, image.size, 0.0))
+            image = image.only(used, used)
         if noise.kernel is not None:
             grid = noise.before.shape[1:]
 
@@ -429,14 +429,11 @@ class SetLaw(AbstractLaw):
 
             near, read = fed(jnp.ones_like(noise.kernel)), fed(noise.kernel != 0)
 
-            def keep(charge, sound):
-                # A sound value behind a share of zero moves the slopes in that share.
-                sound = sound & jnp.isfinite(charge)
-                return jnp.where(read | (near & sound), charge, 0.0)
-
             if image is not None:
-                image = replace(image, size=keep(image.size, True))
-            before = keep(noise.before, noise.before >= 0)
+                image = image.only(read, near)
+            # A sound value behind a share of zero moves the slopes in that share.
+            sound = jnp.isfinite(noise.before) & (noise.before >= 0)
+            before = jnp.where(read | (near & sound), noise.before, 0.0)
             clean = before, jnp.where(used, noise.after, 0.0)
             noise = eqx.tree_at(lambda noise: (noise.before, noise.after), noise, clean)
         if noise.offsets is not None and noise.offsets.weights is not None:

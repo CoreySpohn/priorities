@@ -9,6 +9,7 @@ of its own. Without more every pixel has a value for itself. A pattern that is a
 import math
 from abc import abstractmethod
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from itertools import product
 
 import equinox as eqx
@@ -91,6 +92,19 @@ class Grain(AbstractGrain):
                     "no pattern has these correlations: some sum over its pixels would "
                     "have a variance below zero"
                 )
+
+    @classmethod
+    def from_width(cls, width_px: float) -> "Grain":
+        """Return a grain that falls with the distance as a normal curve.
+
+        Args:
+            width_px: Its standard deviation in pixels, above zero.
+        """
+        if not width_px > 0:
+            raise ValueError(f"a grain needs a width above 0, got {width_px}")
+        steps = jnp.arange(-math.ceil(6 * width_px), math.ceil(6 * width_px) + 1)
+        one = jnp.exp(-0.5 * (steps / width_px) ** 2)
+        return cls(one[:, None] * one)
 
     def on(self, frame: tuple[int, int]) -> "_Steps":
         """Return the correlation of the pixels of a frame ``(ny, nx)``."""
@@ -403,6 +417,22 @@ class Patterns(eqx.Module):
         if self.limits is not None:
             total = total + jnp.sum(self.limits**2, axis=1)
         return total
+
+    def only(self, read: Array, near: Array) -> "Patterns":
+        """Return the patterns without what they hold where nobody reads them.
+
+        Args:
+            read: Whether light of a pixel counts in some record, ``(E, ny, nx)``.
+            near: Whether it would with another coupling. What is finite there stays,
+                since the slopes in the coupling ask for it.
+        """
+
+        def keep(size, read, near):
+            return jnp.where(read | (near & jnp.isfinite(size)), size, 0.0)
+
+        one, two = jnp.any(read, axis=0), jnp.any(near, axis=0)
+        parts = [replace(part, size=keep(part.size, one, two)) for part in self.parts]
+        return replace(self, size=keep(self.size, read, near), parts=parts)
 
     def links(self) -> AbstractLinks | None:
         """Return how the pixels of a pattern go together, or None if they do not."""
