@@ -25,7 +25,14 @@ from priorities._composite import Mixture, MultivariateNormal, TruncatedDistribu
 from priorities._distribution import AbstractDistribution
 from priorities._gaussian import Factor, Gaussian
 from priorities._law import AbstractLaw
-from priorities._patterns import Grain, Patterns
+from priorities._patterns import (
+    AbstractGrain,
+    AbstractLinks,
+    Grain,
+    Part,
+    Patterns,
+    TabulatedGrain,
+)
 from priorities._process import Path, Process
 from priorities._records import (
     Beta,
@@ -53,7 +60,9 @@ __all__ = [
     "INACCURATE",
     "INVALID_VARIANCE",
     "AbstractDistribution",
+    "AbstractGrain",
     "AbstractLaw",
+    "AbstractLinks",
     "AbstractSum",
     "Beta",
     "Factor",
@@ -67,6 +76,7 @@ __all__ = [
     "Mixture",
     "MultivariateNormal",
     "Normal",
+    "Part",
     "Path",
     "Patterns",
     "Process",
@@ -75,6 +85,7 @@ __all__ = [
     "ReadOffsets",
     "Scored",
     "SetLaw",
+    "TabulatedGrain",
     "TruncatedDistribution",
     "Uniform",
     "WeightedCounts",

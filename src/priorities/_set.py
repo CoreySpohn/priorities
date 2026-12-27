@@ -35,7 +35,6 @@ from priorities._gaussian import Factor, Gaussian, _log_volume
 from priorities._law import AbstractLaw
 from priorities._patterns import Patterns, as_patterns, moved
 from priorities._roots import (
-    _GrainRoot,
     couple,
     couple_transposed,
     in_batches,
@@ -378,9 +377,9 @@ class SetLaw(AbstractLaw):
             by_pixel = self.image.without_grain() is not None
             if by_pixel and self.noise.kernel is not None:
                 raise ValueError(
-                    "a pattern of unknown size, or one without the grain, cannot be "
-                    "left out where neighboring pixels are coupled: give it a size as "
-                    "a column of loads"
+                    "a pattern of unknown size, or a limit on light, cannot be left "
+                    "out where neighboring pixels are coupled: give it a size as a "
+                    "column of loads"
                 )
         if self.response.ndim != 4 or self.response.shape[:3] != shape:
             raise ValueError(f"response must be {shape} + (K,): {self.response.shape}")
@@ -514,43 +513,21 @@ class SetLaw(AbstractLaw):
         light = law._read(light + draw(early, law.before), law.kernel)
         return data + light + draw(late, law.after)
 
-    def imagine(self, data, status, key: Array, count: int) -> tuple["Scored", Array]:
-        """Draw the unknowns of ``image`` as they may be, given data.
+    def covary_image(self, images: Array) -> Array:
+        """Apply the covariance that ``image`` adds to the data to some images.
 
-        They are standard normal numbers in the law. Where data say nothing a draw is
-        one from before the data, and elsewhere its scatter shows what is wrong with the
-        law. ``image.unfold`` makes patterns ``(count, M, ny, nx)`` of them, with a
-        standard deviation of one in every pixel in the law. The mean square of these
-        says how large the light is that the data hold, over the size that the law
-        gives it.
+        It is linear in that covariance, so its derivative in a number of ``image`` is
+        what a change of the number does. Patterns of unknown size and limits are left
+        out.
 
         Args:
-            data: Recorded data, as :meth:`given` takes them.
-            status: As there.
-            key: PRNG key.
-            count: Number of draws.
-
-        Returns:
-            The score of the data, and the unknowns ``(unknowns, count)``.
+            images: Shape ``(E, ny, nx, n)``.
         """
-        scored = self.given(data, status)
-        seen = self._predicted & ~is_unknown(jnp.broadcast_to(status, self.mean.shape))
-        image = self._reaching(self._predicted)[1]
-        first, *keys = jax.random.split(key, 3)
-        white = jax.random.normal(first, (image.unknowns, count), image.size.dtype)
-        light = jnp.moveaxis(image.shine(white), -1, 0)
-        if image.ungrained is not None:
-            more = jax.random.split(jax.random.fold_in(key, 3), count)
-            light = light + jax.vmap(image.sample_ungrained)(more)
-        keys = [jax.random.split(each, count) for each in keys]
-        drawn = jax.vmap(self._drawn, out_axes=-1)(light, *keys)
-        # What a draw of everything lacks to be the data, carried back to the patterns.
-        lacks = jnp.where(seen[..., None], data[..., None] - drawn, 0.0)
-        back = scored.solve(lacks)
-        kernel = self.noise.kernel
-        if kernel is not None:
-            back = couple_transposed(back, kernel, image.size.shape[1:])
-        return scored, white + image.collect(back)
+        image, kernel = self._reaching(self._predicted)[1], self.noise.kernel
+        if kernel is None:
+            return image.covary(images)
+        charge = couple_transposed(images, kernel, image.size.shape[1:])
+        return couple(image.covary(charge), kernel, images.shape[1:3])
 
     def log_prob(self, value: Array) -> Array:
         """Return the log density of data, all of them good.
@@ -613,7 +590,7 @@ class SetLaw(AbstractLaw):
         changes = self._respond(units[:, read])
         whiten = pixels.whiten
         rows = whiten(changes)
-        if noise.kernel is not None or isinstance(pixels, _GrainRoot):
+        if noise.kernel is not None or (image is not None and image.linked):
             rows = in_batches(whiten, changes, used.size)
         miss = whiten((data - self.mean)[..., None]).ravel()
         return pixels, rows, miss, used, reason, broken
@@ -655,7 +632,8 @@ def _score(laws, data, words) -> "Scored":
     after, log_prob, learned = belief._condition(factor)
     columns, turn = _in_stacks(learned, [each.shape[:3] for each in rows])
     coupled = tuple(law.noise.kernel is not None for law in laws)
-    solve = _Solve(pixels, columns, turn, coupled)
+    linked = any(law.image is not None and law.image.linked for law in laws)
+    solve = _Solve(pixels, columns, turn, coupled, linked)
     error = jnp.zeros_like(log_prob)
     inaccurate = 0
     if any(coupled):
@@ -765,6 +743,7 @@ class _Solve(eqx.Module):
     learned: tuple
     turn: Array
     coupled: tuple[bool, ...] = eqx.field(static=True)
+    linked: bool = eqx.field(static=True)  # whether a grain links pixels
 
     def _apply(self, images):
         """Apply the inverse to one stack of images for each set."""
@@ -792,8 +771,7 @@ class _Solve(eqx.Module):
             raise ValueError(
                 f"expected images of shapes {shapes} + (n,) with one n, got {got}"
             )
-        grained = any(isinstance(p, _GrainRoot) for p in self.pixels)
-        if not any(self.coupled) and not grained:
+        if not any(self.coupled) and not self.linked:
             return self._apply(images)
 
         # Pixels that are linked need many passes over every image.

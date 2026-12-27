@@ -1,8 +1,8 @@
 """Unknown patterns that exposures share, against covariances written out in full.
 
-The reference builds every matrix in numpy, entry by entry for the grain. For patterns
-of unknown size it takes an orthonormal basis of all images that they cannot make, and
-scores the data in that basis.
+The reference builds every matrix in numpy, entry by entry for the links of pixels. For
+patterns of unknown size it takes an orthonormal basis of all images that they cannot
+make, and scores the data in that basis.
 """
 
 from dataclasses import replace
@@ -12,8 +12,18 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from hwoutils.memory import MemoryLimit
+from scipy.signal import correlate2d
 
-from priorities import Gaussian, Grain, GridNoise, Patterns, ReadOffsets, SetLaw
+from priorities import (
+    Gaussian,
+    Grain,
+    GridNoise,
+    Part,
+    Patterns,
+    ReadOffsets,
+    SetLaw,
+    TabulatedGrain,
+)
 
 pytestmark = pytest.mark.float64_only(reason="set laws are 64-bit by contract")
 
@@ -25,10 +35,11 @@ FORMS = {
     "loads": "loads",
     "grain": "grain",
     "free": "free",
-    "ungrained": "grain ungrained",
-    "all": "loads grain free ungrained offsets",
-    "all without a grain": "loads free ungrained offsets",
-    "coupled": "loads grain offsets kernel",
+    "limits": "grain limits",
+    "sum": "grain any alone",
+    "all": "loads grain any alone free limits offsets",
+    "all without a grain": "loads alone free limits offsets",
+    "coupled": "loads grain any alone offsets kernel",
     "coupled without a grain": "loads kernel",
 }
 
@@ -42,9 +53,14 @@ def make(terms, seed=0):
     status[:2, 1, 2] = status[1:, 2, 1] = BAD
     kernel = 0.02 * np.array([[0.1, 1.0, 0.2], [1.4, 0, 0.8], [0.1, 1.2, 0]])
     kernel[1, 1] = 1 - kernel.sum()
-    # A grain without any symmetry that reaches beyond the frame.
-    rows, columns = np.mgrid[-5:6, -6:7]
+    # White noise under a kernel without any symmetry, which reaches beyond the frame.
+    rows, columns = np.mgrid[-3:4, -4:5]
     far = np.hypot(rows - 0.4 * columns, 0.6 * columns)
+    kernel_of_noise = np.exp(-far / 1.5) * rng.uniform(0.8, 1.2, far.shape)
+    alike = correlate2d(kernel_of_noise, kernel_of_noise)
+    any_root = rng.normal(size=2 * (grid[1] * grid[2],))
+    any_two = any_root @ any_root.T
+    scale = np.sqrt(np.diag(any_two))
     pointing = rng.normal(size=(EXPOSURES, 2))
     return {
         "mean": rng.normal(size=SHAPE),
@@ -54,12 +70,14 @@ def make(terms, seed=0):
         "size": rng.uniform(1.0, 4.0, grid),
         "loads": rng.normal(size=(EXPOSURES, 2)),
         "free": pointing - pointing.mean(axis=0),
-        "grain": np.exp(-far / 1.5) * rng.uniform(0.8, 1.2, far.shape),
+        "grain": alike / alike.max(),
+        "any": any_two / scale / scale[:, None],
+        "parts": rng.uniform(0.2, 1.0, (3, *grid[1:])),
         "kernel": kernel,
         "widths": rng.uniform(0.1, 0.4, (3, EXPOSURES)),
         "response": rng.normal(size=(*SHAPE, 1)),
         "data": 3 * rng.normal(size=SHAPE),
-        "ungrained": rng.normal(size=(EXPOSURES, 2)),
+        "limits": rng.uniform(1.0, 4.0, (EXPOSURES, 2, *grid[1:])),
     }
 
 
@@ -70,10 +88,12 @@ def build(case, terms):
         return case[name] if name in terms else None
 
     offsets = ReadOffsets(*case["widths"]) if "offsets" in terms else None
-    grain = Grain(case["grain"]) if "grain" in terms else None
+    grains = Grain(case["grain"]), TabulatedGrain(case["any"]), None
+    parts = zip(("grain", "any", "alone"), case["parts"], grains, strict=True)
+    parts = [Part(size, grain) for name, size, grain in parts if name in terms]
     noise = GridNoise(case["before"], case["after"], term("kernel"), offsets)
     size, loads = case["size"], term("loads")
-    image = Patterns(size, loads, term("free"), grain, term("ungrained"))
+    image = Patterns(size, loads, term("free"), parts, term("limits"))
     belief = Gaussian(("gain",), jnp.array([0.7]), jnp.array([[0.5]]))
     status = jnp.zeros(SHAPE, jnp.int32)
     reads = ((0,),) * EXPOSURES
@@ -81,15 +101,25 @@ def build(case, terms):
 
 
 def maps(case, terms):
-    """Return what each pattern adds to the record, the grain, and the coupling."""
+    """Return what each pattern adds to the record, the links, and the coupling."""
     _, my, mx = case["size"].shape
     y, x = np.divmod(np.arange(my * mx), mx)
-    grain = np.eye(my * mx)
-    if "grain" in terms:
-        dy, dx = y[:, None] - y + 5, x[:, None] - x + 6
-        inside = (dy >= 0) & (dy < 11) & (dx >= 0) & (dx < 13)
-        grain = np.where(inside, case["grain"][dy * inside, dx * inside], 0)
-        grain = grain / np.sqrt(np.sum(grain**2, axis=1, keepdims=True))
+    dy, dx = y[:, None] - y + 6, x[:, None] - x + 8
+    inside = (dy >= 0) & (dy < 13) & (dx >= 0) & (dx < 17)
+    each = {
+        "grain": np.where(inside, case["grain"][dy * inside, dx * inside], 0),
+        "any": case["any"],
+        "alone": np.eye(my * mx),
+    }
+    links, power = None, 0.0
+    for size, (name, alike) in zip(case["parts"], each.items(), strict=True):
+        if name in terms:
+            part = np.outer(size, size) * alike
+            links = part if links is None else links + part
+            power = power + size.ravel() ** 2
+    if links is None:
+        links, power = np.eye(my * mx), np.ones(my * mx)
+    links = links / np.sqrt(np.outer(power, power))
     margin = (my - NY) // 2
     couple = np.eye(my * mx)
     if "kernel" in terms:
@@ -102,16 +132,16 @@ def maps(case, terms):
         np.vstack([couple * case["size"][e].ravel() * load[e] for e in range(4)])
         for load in loads.T
     ]
-    return light, grain, couple
+    return light, links, couple
 
 
 def dense(case, terms):
     """Return the covariance of all pixels, and the images that nothing is known of."""
-    light, grain, couple = maps(case, terms)
-    covariance = sum(one @ grain @ grain.T @ one.T for one in light)
+    light, links, couple = maps(case, terms)
+    covariance = sum(one @ links @ one.T for one in light)
     covariance += np.outer(case["response"], case["response"]) * 0.5**2
-    for load in case["ungrained"].T if "ungrained" in terms else ():
-        root = np.vstack([np.diag(case["size"][e].ravel() * load[e]) for e in range(4)])
+    for size in np.moveaxis(case["limits"], 1, 0) if "limits" in terms else ():
+        root = np.vstack([np.diag(size[e].ravel()) for e in range(4)])
         covariance += root @ root.T
     y, x = np.divmod(np.arange(NY * NX), NX)
     signs = (-1.0) ** x
@@ -165,9 +195,9 @@ def condition(case, terms):
 def test_patterns_are_a_dense_normal_law(terms):
     """The score, the belief and the solve are those of the matrices written out.
 
-    Fails if a load goes to another exposure, if the grain is turned, wrapped around the
-    frame or not divided by its size at an edge, if a pattern of unknown size leaves
-    something behind, or if a pixel that too few exposures record is counted.
+    Fails if a load goes to another exposure, if a grain is turned or wrapped around the
+    frame, if a part has the size or the grain of another, if a pattern of unknown size
+    leaves something behind, or if a pixel that too few exposures record is counted.
     """
     case = make(terms)
     law = build(case, terms)
@@ -230,7 +260,9 @@ def test_a_law_may_have_no_shared_value():
     np.testing.assert_allclose(second, first, rtol=CLOSE)
 
 
-@pytest.mark.parametrize("terms", ["loads grain kernel", "loads grain ungrained"])
+@pytest.mark.parametrize(
+    "terms", ["loads grain any kernel", "loads grain alone limits"]
+)
 def test_draws_have_the_covariance_of_the_law(terms):
     """The mean square of 20,000 draws is right between any two pixels of the set.
 
@@ -248,55 +280,30 @@ def test_draws_have_the_covariance_of_the_law(terms):
     np.testing.assert_allclose(seen, wanted, rtol=0.05)
 
 
-@pytest.mark.parametrize("terms", ["loads grain free ungrained", "loads grain kernel"])
-def test_imagined_patterns_are_those_that_the_data_allow(terms):
-    """Draws of the patterns behind data have the mean and covariance of numpy.
+def test_no_sum_over_pixels_varies_more_than_in_the_limit():
+    """Fails if light alone in each pixel, as large as ``most`` says, can be too small.
 
-    Eight random sums of all their pixels are compared over 20,000 draws. Fails if a
-    draw is one from before the data, or leaves the coupling or the shared value out.
+    The largest variance of any sum over the pixels of a pattern is 1.02 times that of
+    the best limit that one number for all pixels can give. The parts differ from pixel
+    to pixel, so a limit that takes the mean of their sizes is too small somewhere.
     """
+    terms = "grain alone"
     case = make(terms)
-    light, grain, _ = maps(case, terms)
-    inverse = invert(case, terms)[0]
-    before = np.kron(np.eye(2), grain @ grain.T)
-    seen = np.hstack(light) @ before
-    miss = case["data"].ravel() - case["mean"].ravel()
-    miss = miss - 0.7 * case["response"].ravel()
-    after = before - seen.T @ inverse @ seen
-    law, key = build(case, terms), jax.random.key(4)
-    drawn = law.imagine(case["data"], case["status"], key, 20_000)[1]
-    drawn = law.image.unfold(drawn)
-    along = np.random.default_rng(5).normal(size=(8, len(before)))
-    sums = np.asarray(drawn).reshape(20_000, -1) @ along.T
-    wanted = np.einsum("ij,jk,ik->i", along, after, along)
-    np.testing.assert_allclose(sums.var(axis=0), wanted, rtol=0.05)
-    scatter = np.sqrt(wanted / 20_000).max()
-    middle = along @ seen.T @ inverse @ miss
-    np.testing.assert_allclose(sums.mean(axis=0), middle, 0, 4 * scatter)
+    case["parts"][0, :, 0] = 1e-3  # a column of pixels that are nearly alone
+    links, most = maps(case, terms)[1], np.ravel(build(case, terms).image.most())
+    left = np.linalg.eigvalsh(np.diag(most**2) - links)
+    assert left[0] > -1e-12 and most.min() < 1.01 and left[0] < 0.5
 
 
-def test_an_imagined_pixel_has_a_noise_of_its_own():
-    """Fails if the shared value and the noise of an imagined set come from one key.
+@pytest.mark.parametrize(
+    "terms", ["loads grain any alone free offsets", "loads grain alone kernel"]
+)
+def test_a_derivative_in_the_size_follows_the_dense_law(terms):
+    """The slope of the log density along other sizes and noise is that of numpy.
 
-    One pixel holds a pattern, a gain and noise, with a variance of one each. The data
-    leave two thirds of the variance of the pattern, and 100,000 draws give that to
-    0.5 percent. With one key it would be 0.90.
+    So are the slopes of the belief and of a solve, which go through a root that may be
+    turned. Fails if one of its two factors is not followed, or the sign is another.
     """
-
-    @jax.jit
-    def variance(key):
-        one = jnp.ones((1, 1, 1))
-        gain = Gaussian(("gain",), jnp.zeros(1), jnp.eye(1))
-        noise, sound = GridNoise(one, 0 * one), jnp.zeros(one.shape, jnp.int32)
-        law = SetLaw(one, sound, noise, one, one[None], gain, ((0,),))
-        return law.imagine(one, 0, key, 100_000)[1].var()
-
-    np.testing.assert_allclose(variance(jax.random.key(0)), 2 / 3, rtol=0.02)
-
-
-def test_a_derivative_in_the_size_follows_the_dense_law():
-    """The slope of the log density along another size and noise is that of numpy."""
-    terms = "loads grain free offsets"
     case = make(terms)
     more = np.random.default_rng(3).normal(size=case["size"].shape)
 
@@ -304,28 +311,45 @@ def test_a_derivative_in_the_size_follows_the_dense_law():
         return {
             **case,
             "size": case["size"] * (1 + 0.1 * t * more),
+            "parts": case["parts"] * xp.exp(0.3 * t * more[:3]),
             "before": case["before"] * xp.exp(0.1 * t * more),
         }
 
-    def score(t):
-        return build(at(t, jnp), terms).given(case["data"], case["status"]).log_prob
+    def said(t):
+        scored = build(at(t, jnp), terms).given(case["data"], case["status"])
+        solved = jnp.sum(scored.solve(IMAGES) * IMAGES)
+        variance = jnp.sum(scored.belief.root**2)
+        return jnp.stack((scored.log_prob, scored.belief.mean[0], variance, solved))
+
+    def wanted(t):
+        log_prob, mean, variance, solved, _ = condition(at(t, np), terms)
+        return np.array([log_prob, mean, variance, np.sum(solved * IMAGES)])
 
     step = 1e-3
-    wanted = [condition(at(t, np), terms)[0] for t in (step, -step)]
-    slope = (wanted[0] - wanted[1]) / (2 * step)
-    np.testing.assert_allclose(jax.grad(score)(0.0), slope, rtol=1e-6)
+    slope = (wanted(step) - wanted(-step)) / (2 * step)
+    np.testing.assert_allclose(jax.jacrev(said)(0.0), slope, rtol=1e-5)
+    np.testing.assert_allclose(jax.jacfwd(said)(0.0), slope, rtol=1e-5)
+    curved = (wanted(step) - 2 * wanted(0.0) + wanted(-step)) / step**2
+    again = jax.jacfwd(jax.jacrev(said))(0.0)
+    np.testing.assert_allclose(again, curved, rtol=1e-3)
 
 
 def test_what_does_not_fit_is_refused():
     """A frame that is too large is refused before anything is allocated, in words."""
     size = jnp.ones((2, 300, 300))
-    with pytest.raises(MemoryLimit, match=r"90000 pixels.*181 GiB.*29\d\d\d pixels"):
-        Patterns(size, grain=Grain(jnp.ones((3, 3))))
+    with pytest.raises(MemoryLimit, match=r"90000 pixels.*121 GiB.*36\d\d\d pixels"):
+        Patterns(size, parts=[Part(1.0, Grain(jnp.eye(1)))])
     with pytest.raises(ValueError, match="odd by odd"):
         Grain(jnp.ones((3, 4)))
+    with pytest.raises(ValueError, match="no pattern has these correlations"):
+        Grain(jnp.array([[0.9, 1.0, 0.9]]))
+    with pytest.raises(ValueError, match=r"a table of \(4, 4\).* has 90000 pixels"):
+        TabulatedGrain(jnp.eye(4)).on((300, 300))
+    with pytest.raises(ValueError, match="limits need an image for each of 2"):
+        Patterns(size, limits=jnp.ones((3, 1, 300, 300)))
     with pytest.raises(ValueError, match="loads needs a row for each of 2 exposures"):
         Patterns(size, loads=jnp.ones((3, 1)))
-    for terms in ("free kernel", "grain ungrained kernel"):
+    for terms in ("free kernel", "grain limits kernel"):
         with pytest.raises(ValueError, match="cannot be left out where neighboring"):
             build(make(terms), terms)
 

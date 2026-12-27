@@ -41,14 +41,18 @@ LAWS = {
 }
 # What a law is built from or returns.
 PARTS = {
+    "AbstractGrain",
+    "AbstractLinks",
     "Factor",
     "Grain",
     "GridNoise",
+    "Part",
     "Path",
     "Patterns",
     "Process",
     "ReadOffsets",
     "Scored",
+    "TabulatedGrain",
 }
 STATUS = {"INACCURATE", "INVALID_VARIANCE"}
 FUNCTIONS = {

@@ -19,6 +19,9 @@ those before it that are near. ``_CoupledRoot`` uses a chain for the pixels, and
 ``_DenseRoot`` comes after them. It adds no chain, so it is as good as the root before
 it. It has to come later: an offset links a whole line, and a grain links pixels at any
 distance, and the image could not be a chain after that.
+
+A grain has a root of its own where no pixels are coupled, ``_LinkedRoot``. It comes
+before the offsets, since the noise of a pixel is then one number for each exposure.
 """
 
 import math
@@ -33,7 +36,9 @@ from equinox import AbstractVar
 from hwoutils.constants import log_sqrt_2pi
 from jax import Array
 from jax.lax import stop_gradient
-from jax.scipy.linalg import block_diag, cho_solve, solve_triangular
+from jax.scipy.linalg import cho_solve, solve_triangular
+
+from priorities._patterns import lifted
 
 # How far a chain looks back, in units of the reach of the kernel.
 _LOOK_BACK = 3
@@ -62,7 +67,7 @@ def pixel_root(noise, image, good):
         image: The ``Patterns``, or None. The same holds for their size.
         good: Which pixels are data, ``(E, ny, nx)``.
     """
-    alone = image is None or image.grain is None
+    alone = image is None or not image.linked
     if noise.kernel is None and noise.offsets is None and alone:
         return _PixelRoot(noise, image, good)
     return _linked_root(noise, image, good)
@@ -71,21 +76,24 @@ def pixel_root(noise, image, good):
 # Compiled here, so that a call outside of any other compiled function compiles once.
 @eqx.filter_jit
 def _linked_root(noise, image, good):
-    dense = image is not None and image.grain is not None
-    reach = (0, 0)
     if noise.kernel is None:
-        # Patterns that the grain does not link leave with the pixels.
-        root = _PixelRoot(noise, image.without_grain() if dense else image, good)
-    else:
-        root = _CoupledRoot(noise, good)
-        dense = image is not None and not image.is_one
-        if image is not None and not dense:
-            root = _ImageRoot(root, image.size)
-        reach = tuple(_LOOK_BACK * (size // 2) for size in noise.kernel.shape)
+        if image is None or not image.linked:
+            root, reach = _PixelRoot(noise, image, good), (0, 0)
+        else:
+            # Patterns that the grain does not link leave with the pixels.
+            root = _PixelRoot(noise, image.without_grain(), good)
+            root, reach = _LinkedRoot(root, image), None
+        if noise.offsets is None:
+            return root
+        return _OffsetRoot(root, noise.offsets, reach, linked=image is not None)
+    root = _CoupledRoot(noise, good)
+    if image is not None and image.is_one:
+        root = _ImageRoot(root, image.size)
     if noise.offsets is not None:
-        linked = image is not None and (not dense or image.without_grain() is not None)
+        reach = tuple(_LOOK_BACK * (size // 2) for size in noise.kernel.shape)
+        linked = image is not None and image.is_one
         root = _OffsetRoot(root, noise.offsets, reach, linked=linked)
-    return _GrainRoot(root, image) if dense else root
+    return root if image is None or image.is_one else _PatternRoot(root, image)
 
 
 def couple(charge, kernel, frame):
@@ -146,20 +154,18 @@ def volume_error(roots, shared, turn):
         turn: The matrix ``(r, r)`` that takes these units to those of the posterior.
     """
     key = jax.random.key(1)
-    signs = jax.random.rademacher(key, (len(turn), _DRAWS), turn.dtype)
-    values = turn @ signs
-    excess = jnp.sum(values**2, axis=0) - len(turn)
+    values = turn @ jax.random.rademacher(key, (len(turn), _DRAWS), turn.dtype)
+    excess = 0.0
     for root, columns in zip(roots, shared, strict=True):
+        if not root.coupled:  # exact
+            continue
         images = columns @ values
         while isinstance(root, _DenseRoot):
-            drawn, more = root.draw(images)
-            images, excess, root = images + drawn, excess + more, root.inner
-        if isinstance(root, _PixelRoot):  # exact: the covariance gives the images back
-            twice, solved = images, root.solve(images)
-        else:
-            solved = root.solve(images)
-            twice = 2 * images - root.covary(solved)
-        excess = excess + jnp.einsum("eyxn,eyxn->n", solved, twice)
+            images, root = images + root.draw(images), root.inner
+        solved = root.solve(images)
+        excess = excess + jnp.einsum(
+            "eyxn,eyxn->n", solved, images - root.covary(solved)
+        )
     return jnp.sqrt(jnp.mean(excess**2))
 
 
@@ -245,7 +251,7 @@ class _PixelRoot(eqx.Module):
         variance = jnp.where(good, noise.before + noise.after, 1.0)
         scale = jnp.where(good, 1 / jnp.sqrt(variance), 0.0)
         volume, count = 0.5 * jnp.sum(jnp.log(variance)), jnp.sum(good)
-        free, loads, ungrained = ([], [], []) if image is None else image.columns()
+        free, loads, limits = ([], [], []) if image is None else image.columns()
         columns, shrinks = [], []
         plain = []  # the same directions, without the noise as a measure
         for column in free:
@@ -265,7 +271,7 @@ class _PixelRoot(eqx.Module):
             plain.append((jnp.where(new, bare, 0.0), bare2))
             volume = volume + 0.5 * jnp.sum(jnp.log(length2) - jnp.log(bare2))
             count = count - jnp.sum(new)
-        for column in loads + ungrained:
+        for column in loads + limits:
             b = jnp.where(good, column, 0.0) * scale
             b = _contract(columns, shrinks, b[..., None])[..., 0]
             length = jnp.sqrt(1 + jnp.sum(b**2, axis=0))
@@ -659,18 +665,11 @@ class _DenseRoot(_AbstractRoot):
         return images - self.inner.solve(self._light(self._best(images, values)))
 
     def draw(self, images):
-        """Draw unknowns from what the data leave open once some images are known.
-
-        Returns:
-            Their images, and how much longer the unknowns are than the random signs
-            that they are made of.
-        """
+        """Draw what the data leave open once some images are known, and image it."""
         shape = (*self.factor.shape[:2], images.shape[-1])
         signs = jax.random.rademacher(jax.random.key(2), shape, images.dtype)
         free = solve_triangular(self.factor, signs, lower=True, trans=1)
-        values = free - self._best(self.inner.solve(images))
-        more = jnp.sum(values**2, axis=(0, 1)) - shape[0] * shape[1]
-        return self._light(values), more
+        return self._light(free - self._best(self.inner.solve(images)))
 
 
 class _OffsetRoot(_DenseRoot):
@@ -680,7 +679,7 @@ class _OffsetRoot(_DenseRoot):
     links the offsets of all of them. Without one, each exposure has its own matrix.
     """
 
-    inner: _PixelRoot | _CoupledRoot | _ImageRoot
+    inner: "_PixelRoot | _LinkedRoot | _CoupledRoot | _ImageRoot"
     offsets: eqx.Module
     factor: Array
     constant: Array
@@ -688,23 +687,12 @@ class _OffsetRoot(_DenseRoot):
 
     def __init__(self, inner, offsets, reach, *, linked):
         self.inner, self.offsets = inner, offsets
-        matrix = _read_offsets(inner, offsets, reach, linked)
+        if reach is None:
+            matrix = _read_all_offsets(inner, offsets)
+        else:
+            matrix = _read_offsets(inner, offsets, reach, linked)
         self.factor = jnp.linalg.cholesky(matrix + jnp.eye(matrix.shape[-1]))
         self.constant, self.error = self._constant(), inner.error
-
-    @property
-    def size(self):
-        """Number of offsets of all exposures."""
-        return self.factor.shape[0] * self.factor.shape[1]
-
-    @property
-    def lower(self):
-        """The factor of all offsets as one matrix."""
-        return block_diag(*self.factor)
-
-    def light_of(self, units):
-        """Return the images of offsets ``(size, n)``."""
-        return self._light(units)
 
     def _images(self, values):
         return self.offsets.images(values, self.good.shape[1:])
@@ -714,25 +702,36 @@ class _OffsetRoot(_DenseRoot):
         return seen.reshape(*self.factor.shape[:2], images.shape[-1])
 
 
-class _GrainRoot(_DenseRoot):
-    """A root after patterns are integrated out whose pixels go together.
+class _PatternRoot(_DenseRoot):
+    """A root after patterns are integrated out where neighboring pixels are coupled.
 
-    One matrix holds all pixels of all patterns.
+    One matrix holds all pixels of all patterns. Its unknowns are independent, and the
+    root of the links of a grain makes patterns of them.
     """
 
-    inner: _PixelRoot | _CoupledRoot | _OffsetRoot
+    inner: _CoupledRoot | _OffsetRoot
     image: eqx.Module
+    links: Array | None
     factor: Array
     constant: Array
     error: Array
 
     def __init__(self, inner, image):
-        self.inner, self.image = inner, image
-        matrix = self._read_coupled() if inner.coupled else self._read()
-        # It is symmetric but for rounding, and to make it so would take a copy of it.
-        factor = jax.lax.linalg.cholesky(stop_gradient(matrix), symmetrize_input=False)
+        self.inner, self.image, self.links = inner, image, None
+        links = image.links()
+        if links is not None:
+            matrix = lifted(_matrix_of(links), jnp.max(links.most()))
+            self.links = _lower(matrix, _factor(matrix))
+        matrix = self._read()
+        factor = _factor(matrix)
         self.factor, self.error = factor[None], inner.error
         self.constant = inner.constant - _half_log_volume(matrix, factor)
+
+    @property
+    def _unknowns(self):
+        loads = self.image.loads
+        frame = self.image.size.shape[1:]
+        return (1 if loads is None else loads.shape[1]), *frame
 
     def _best(self, images, more=0.0):
         """Return the best unknowns, with a slope that needs no slope of the factor."""
@@ -745,56 +744,213 @@ class _GrainRoot(_DenseRoot):
         return jax.lax.custom_linear_solve(matrix, seen, solve, symmetric=True)
 
     def _read(self):
-        """Return the matrix where nothing but offsets links pixels."""
-        image, offsets, pixels = self.image, None, self.inner
-        if isinstance(pixels, _OffsetRoot):
-            offsets, pixels = pixels, pixels.inner
-        light = jnp.stack(image.columns()[1], axis=-1)
-        white = pixels.whiten(light)
-        weights = jnp.einsum("eyxm,eyxk->mkyx", white, white)
-        taken = jnp.zeros((image.unknowns, 0), white.dtype)
-        if offsets is not None:
-            taken = in_batches(
-                lambda units: image.collect(pixels.solve(offsets.light_of(units))),
-                jnp.eye(offsets.size),
-                pixels.good.size,
-            )
-            lower = offsets.lower
-            taken = solve_triangular(lower, taken.T, lower=True).T
-        batch = max(_BATCH // (4 * image.unknowns), 1)
-        return image.information(weights, taken, batch)
-
-    def _read_coupled(self):
-        """Return the matrix where neighboring pixels are coupled, by whole solves."""
+        """Return the matrix, by whole solves for one unknown after the other."""
+        size = math.prod(self._unknowns)
 
         @jax.checkpoint
         def row(at):
-            unit = jnp.zeros((1, self.image.unknowns, 1)).at[0, at, 0].set(1.0)
+            unit = jnp.zeros((1, size, 1)).at[0, at, 0].set(1.0)
             found = self._collect(self.inner.solve(self._light(unit)))[0, :, 0]
             return found.at[at].add(1.0)
 
         batch = max(_BATCH // self.inner.good.size, 1)
-        return jax.lax.map(row, jnp.arange(self.image.unknowns), batch_size=batch)
+        return jax.lax.map(row, jnp.arange(size), batch_size=batch)
+
+    def _spread(self, values, root):
+        """Apply a root of the links to each pattern of ``(M, ny, nx, n)``."""
+        if root is None:
+            return values
+        flat = values.reshape(len(values), -1, values.shape[-1])
+        return jnp.einsum("pq,mqn->mpn", root, flat).reshape(values.shape)
 
     def _images(self, values):
-        light = self.image.shine(values[0])
-        kernel = self._kernel
-        return light if kernel is None else couple(light, kernel, self.good.shape[1:])
+        values = values[0].reshape(*self._unknowns, values.shape[-1])
+        light = self.image.shine(self._spread(values, self.links))
+        return couple(light, self._kernel, self.good.shape[1:])
 
     def _collect(self, images):
-        kernel = self._kernel
-        if kernel is not None:
-            grid = self.image.size.shape[1:]
-            images = couple_transposed(images, kernel, grid)
-        return self.image.collect(images)[None]
+        images = couple_transposed(images, self._kernel, self.image.size.shape[1:])
+        root = None if self.links is None else self.links.T
+        seen = self._spread(self.image.collect(images), root)
+        return seen.reshape(1, -1, images.shape[-1])
 
     @property
     def _kernel(self):
-        """The coupling of neighboring pixels, or None."""
+        """The coupling of neighboring pixels."""
         root = self.inner
         while isinstance(root, _DenseRoot):
             root = root.inner
-        return root.noise.kernel if root.coupled else None
+        return root.noise.kernel
+
+
+class _LinkedRoot(eqx.Module):
+    """The exact root after patterns with a grain, when no pixels are coupled.
+
+    What all exposures say about the patterns in one pixel are a few numbers, one for
+    each pattern: the data along orthonormal columns ``Q``, in units of the noise. With
+    the sizes ``R`` of the patterns there, and the links ``K`` of the pixels, these have
+    the covariance ``B = 1 + R K R^T``. So one factor of a matrix over the pixels is
+    all that it takes, its smallest value is one, and ``K`` needs no root.
+    """
+
+    inner: _PixelRoot
+    links: eqx.Module
+    columns: Array  # Q, (E, ny, nx, M)
+    sizes: Array  # R, (M, M, ny, nx)
+    factor: Array  # of B, lower
+    constant: Array
+    error: Array
+
+    def __init__(self, inner, image):
+        self.inner, self.links = inner, image.links()
+        light = jnp.stack(image.columns()[1], axis=-1)
+        self.columns, self.sizes = _straighten(inner.whiten(light))
+        matrix = _matrix_of(self.links, self.sizes)
+        self.factor = _factor(matrix)
+        self.constant = inner.constant - _half_log_volume(matrix, self.factor)
+        self.error = inner.error
+
+    @property
+    def good(self):
+        return self.inner.good
+
+    @property
+    def count(self):
+        return self.inner.count
+
+    @property
+    def coupled(self):
+        return False
+
+    def _through(self, images, divide):
+        """Change the part of whitened images that the patterns can make."""
+        seen = jnp.einsum("eyxm,eyxn->myxn", self.columns, images)
+        flat = seen.reshape(-1, seen.shape[-1])
+        change = divide((self.links, self.sizes), self.factor, flat) - flat
+        change = change.reshape(seen.shape)
+        return images + jnp.einsum("eyxm,myxn->eyxn", self.columns, change)
+
+    def whiten(self, x):
+        return self._through(self.inner.whiten(x), _divide)
+
+    def whiten_transposed(self, y):
+        images = y.reshape(*self.good.shape, y.shape[-1])
+        return self.inner.whiten_transposed(self._through(images, _divide_transposed))
+
+    def solve(self, x):
+        return self.whiten_transposed(self.whiten(x))
+
+
+def _straighten(columns):
+    """Split the columns ``(E, ny, nx, M)`` of each pixel into ``Q`` and ``R``.
+
+    A column that lies along those before it gives zeros in both.
+    """
+    count = columns.shape[-1]
+    done, sizes = [], []
+    for m in range(count):
+        rest, along = columns[..., m], [jnp.zeros(columns.shape[1:3])] * count
+        for k, unit in enumerate(done):
+            along[k] = jnp.sum(unit * rest, axis=0)
+            rest = rest - unit * along[k]
+        length2 = jnp.sum(rest**2, axis=0)
+        new = length2 > _ONE_LINE * jnp.sum(columns[..., m] ** 2, axis=0)
+        length = jnp.sqrt(jnp.where(new, length2, 1.0))
+        done.append(jnp.where(new, rest / length, 0.0))
+        along[m] = jnp.where(new, length, 0.0)
+        sizes.append(jnp.stack(along))
+    return jnp.stack(done, axis=-1), jnp.stack(sizes, axis=1)
+
+
+def _matrix_of(links, sizes=None):
+    """Return the links as a matrix, or ``1 + R K R^T`` with sizes ``R`` around them."""
+    ny, nx = links.shares.shape[1:]
+    count = 1 if sizes is None else len(sizes)
+
+    @jax.checkpoint
+    def row(at):
+        pattern, pixel = jnp.divmod(at, ny * nx)
+        near = links.row(pixel)
+        if sizes is None:
+            return near.ravel()
+        here = sizes[pattern].reshape(count, -1)[:, pixel]
+        both = jnp.einsum("k,nkyx->nyx", here, sizes) * near
+        return both.ravel().at[at].add(1.0)
+
+    size = count * ny * nx
+    batch = max(_BATCH // (4 * size), 1)
+    return jax.lax.map(row, jnp.arange(size), batch_size=batch)
+
+
+def _apply(system, values):
+    """Apply ``R K R^T`` to values ``(M ny nx, n)``."""
+    links, sizes = system
+    each = values.reshape(*sizes.shape[1:], values.shape[-1])
+    seen = links.spread(jnp.einsum("nkyx,nyxr->rkyx", sizes, each))
+    return jnp.einsum("nkyx,rkyx->nyxr", sizes, seen).reshape(values.shape)
+
+
+@eqx.filter_custom_jvp
+def _divide(system, factor, values):
+    """Divide values by the factor of ``B = 1 + R K R^T``.
+
+    A root of ``B`` may be turned, and what is asked of it does not depend on that. So
+    its slope is that of the root ``C (1 + C^-1 dB C^-T / 2)``, for the lower ``C``: it
+    needs no slope of the factor, and no other matrix than what is at hand.
+    """
+    return solve_triangular(factor, values, lower=True)
+
+
+@_divide.def_jvp
+def _slope_of_divide(primals, tangents):
+    system, factor, _ = primals
+    seen = _divide(*primals)
+    back = _divide_transposed(system, factor, seen)
+    change = _change(system, tangents[0], back)
+    more = change if tangents[2] is None else tangents[2] + change
+    return seen, _divide(system, factor, more)
+
+
+@eqx.filter_custom_jvp
+def _divide_transposed(system, factor, values):
+    """Divide values by the transpose of the factor, with a slope as :func:`_divide`."""
+    return solve_triangular(factor, values, lower=True, trans=1)
+
+
+@_divide_transposed.def_jvp
+def _slope_of_divide_transposed(primals, tangents):
+    system, factor, _ = primals
+    seen = _divide_transposed(*primals)
+    change = _change(system, tangents[0], seen)
+    change = _divide(system, factor, change)
+    more = change if tangents[2] is None else tangents[2] + change
+    return seen, _divide_transposed(system, factor, more)
+
+
+def _change(system, tangent, values):
+    """Return minus half of what a change of ``B`` makes of some values."""
+    if not jax.tree.leaves(tangent):
+        return 0.0
+    _, change = eqx.filter_jvp(lambda x: _apply(x, values), (system,), (tangent,))
+    return -0.5 * change
+
+
+def _factor(matrix):
+    """Return the lower factor of a matrix. Whoever takes it states its slope."""
+    # It is symmetric but for rounding, and to make it so would take a copy of it.
+    return jax.lax.linalg.cholesky(stop_gradient(matrix), symmetrize_input=False)
+
+
+@jax.custom_jvp
+def _lower(matrix, factor):
+    """Return a root of a matrix, which has this factor, with a slope as `_divide`."""
+    return factor
+
+
+@_lower.defjvp
+def _slope_of_lower(primals, tangents):
+    root = _lower(*primals)
+    return root, solve_triangular(root, tangents[0], lower=True).T / 2
 
 
 @jax.custom_jvp
@@ -835,6 +991,18 @@ def _inverse_by_halves(factor):
     seen = last @ across
     first = _inverse_by_halves(first) + across.T @ seen
     return jnp.block([[first, -seen.T], [-seen, last]])
+
+
+def _read_all_offsets(inner, offsets):
+    """Return ``G^T G`` for the offsets of all exposures, by whole solves."""
+    exposures, *frame = inner.good.shape
+    size = exposures * offsets.integrations * offsets.count(tuple(frame))
+
+    def look(units):
+        seen = inner.solve(offsets.images(units, tuple(frame)))
+        return offsets.collect(seen).reshape(size, units.shape[-1])
+
+    return in_batches(look, jnp.eye(size), inner.good.size)[None]
 
 
 def _read_offsets(inner, offsets, reach, linked):
