@@ -7,6 +7,7 @@ make, and scores the data in that basis.
 
 from dataclasses import replace
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -15,19 +16,20 @@ from hwoutils.memory import MemoryLimit
 from scipy.signal import correlate2d
 
 from priorities import (
+    AbstractGrain,
+    AbstractLinks,
     Gaussian,
     Grain,
     GridNoise,
-    Part,
+    PatternPart,
     Patterns,
     ReadOffsets,
     SetLaw,
-    TabulatedGrain,
 )
 
 pytestmark = pytest.mark.float64_only(reason="set laws are 64-bit by contract")
 
-BAD = 1 << 9
+BAD, NONFINITE = 1 << 9, 1 << 4
 SHAPE = EXPOSURES, NY, NX = 4, 4, 3  # small enough that a coupling leaves out no link
 CLOSE = 1e-11  # of the scale of each number
 IMAGES = np.random.default_rng(1).normal(size=(*SHAPE, 2))
@@ -44,6 +46,42 @@ FORMS = {
 }
 
 
+class Table(AbstractGrain, AbstractLinks):
+    """A grain of one's own: any table of the pixels of one frame, with its signs."""
+
+    table: jax.Array
+    frame: tuple[int, int] = eqx.field(static=True)
+
+    def on(self, frame):
+        assert frame == self.frame
+        return self
+
+    def row(self, at):
+        return self.table[at].reshape(self.frame)
+
+    def spread(self, images):
+        return (images.reshape(-1, len(self.table)) @ self.table).reshape(images.shape)
+
+    def between(self, step):
+        at = jnp.arange(len(self.table))
+        y, x = jnp.divmod(at, self.frame[1])
+        y, x = (
+            jnp.clip(k - s, 0, n - 1)
+            for k, s, n in zip((y, x), step, self.frame, strict=True)
+        )
+        return self.table[at, y * self.frame[1] + x].reshape(self.frame)
+
+    def variance_bound(self):
+        return jnp.max(jnp.sum(jnp.abs(self.table), axis=1))
+
+    def draw(self, key, count):
+        size, ways = jnp.linalg.eigh(self.table)
+        white = jax.random.normal(key, (count, len(size)))
+        return (white * jnp.sqrt(jnp.maximum(size, 0)) @ ways.T).reshape(
+            -1, *self.frame
+        )
+
+
 def make(terms, seed=0):
     """Return every number of a law, with one pixel that few exposures record."""
     rng = np.random.default_rng(seed)
@@ -57,7 +95,7 @@ def make(terms, seed=0):
     rows, columns = np.mgrid[-3:4, -4:5]
     far = np.hypot(rows - 0.4 * columns, 0.6 * columns)
     kernel_of_noise = np.exp(-far / 1.5) * rng.uniform(0.8, 1.2, far.shape)
-    alike = correlate2d(kernel_of_noise, kernel_of_noise)
+    together = correlate2d(kernel_of_noise, kernel_of_noise)
     any_root = rng.normal(size=2 * (grid[1] * grid[2],))
     any_two = any_root @ any_root.T
     scale = np.sqrt(np.diag(any_two))
@@ -70,7 +108,8 @@ def make(terms, seed=0):
         "size": rng.uniform(1.0, 4.0, grid),
         "loads": rng.normal(size=(EXPOSURES, 2)),
         "free": pointing - pointing.mean(axis=0),
-        "grain": alike / alike.max(),
+        "grain": together / together.max(),
+        "smoothing": kernel_of_noise,
         "any": any_two / scale / scale[:, None],
         "parts": rng.uniform(0.2, 1.0, (3, *grid[1:])),
         "kernel": kernel,
@@ -88,9 +127,10 @@ def build(case, terms):
         return case[name] if name in terms else None
 
     offsets = ReadOffsets(*case["widths"]) if "offsets" in terms else None
-    grains = Grain(case["grain"]), TabulatedGrain(case["any"]), None
+    grain = Grain(correlation=case["grain"])
+    grains = grain, Table(jnp.asarray(case["any"]), case["size"].shape[1:]), None
     parts = zip(("grain", "any", "alone"), case["parts"], grains, strict=True)
-    parts = [Part(size, grain) for name, size, grain in parts if name in terms]
+    parts = [PatternPart(size, grain) for name, size, grain in parts if name in terms]
     noise = GridNoise(case["before"], case["after"], term("kernel"), offsets)
     size, loads = case["size"], term("loads")
     image = Patterns(size, loads, term("free"), parts, term("limits"))
@@ -112,9 +152,9 @@ def maps(case, terms):
         "alone": np.eye(my * mx),
     }
     links, power = None, 0.0
-    for size, (name, alike) in zip(case["parts"], each.items(), strict=True):
+    for size, (name, table) in zip(case["parts"], each.items(), strict=True):
         if name in terms:
-            part = np.outer(size, size) * alike
+            part = np.outer(size, size) * table
             links = part if links is None else links + part
             power = power + size.ravel() ** 2
     if links is None:
@@ -281,7 +321,7 @@ def test_draws_have_the_covariance_of_the_law(terms):
 
 
 def test_no_sum_over_pixels_varies_more_than_in_the_limit():
-    """Fails if light alone in each pixel, as large as ``most`` says, can be too small.
+    """Fails if light alone in each pixel, as large as the bound says, can be too small.
 
     The covariance of the limit less that of the pattern then has a negative value. The
     parts differ from pixel to pixel, so a limit that takes the mean of their sizes is
@@ -290,23 +330,66 @@ def test_no_sum_over_pixels_varies_more_than_in_the_limit():
     terms = "grain alone"
     case = make(terms)
     case["parts"][0, :, 0] = 1e-3  # a column of pixels that are nearly alone
-    links, most = maps(case, terms)[1], np.ravel(build(case, terms).image.most())
+    links, most = maps(case, terms)[1], np.ravel(build(case, terms).image.std_bound())
     left = np.linalg.eigvalsh(np.diag(most**2) - links)
     assert left[0] > -1e-12 and most.min() < 1.01 and left[0] < 0.5
 
 
-@pytest.mark.parametrize("terms", ["loads grain any alone", "loads grain any kernel"])
-def test_a_pixel_that_nobody_reads_may_hold_anything(terms):
-    """Fails if a part that is no number there spoils the pixels around it."""
+def test_a_size_that_is_no_number_counts_where_somebody_reads():
+    """It breaks the score there, and nothing elsewhere.
+
+    Fails if such a size passes for zero, which it does in any comparison, or if one in
+    a pixel or an exposure that nobody reads spoils the others.
+    """
+    terms = "loads grain any alone limits free"
+    case = make(terms)
+    case["status"][:, 0, 0] = case["status"][3] = BAD
+
+    @jax.jit
+    def score(case):
+        scored = build(case, terms).given(case["data"], case["status"])
+        return scored.log_prob, scored.status
+
+    def with_one(name, at, bad):
+        table = case[name].copy()
+        table[at] = bad
+        return score({**case, name: table})
+
+    known, status = score(case)
+    assert status == 0
+    pixels, rows = ((..., 0, 0), (..., 2, 0)), ((3, 0), (0, 0))
+    of = {"size": pixels, "parts": pixels, "limits": pixels, "loads": rows}
+    of |= {"free": rows, "grain": (None, (6, 8))}
+    for name, (unread, read) in of.items():
+        for bad in (np.nan, np.inf):
+            if unread is not None:
+                found, status = with_one(name, unread, bad)
+                assert status == 0, name
+                np.testing.assert_allclose(found, known, rtol=1e-13, err_msg=name)
+            found, status = with_one(name, read, bad)
+            assert np.isnan(found) and status == NONFINITE, (name, bad)
+
+
+def test_a_pixel_behind_a_kernel_may_hold_anything():
+    """Fails if a size that is no number there spoils the pixels around it."""
+    terms = "loads grain any kernel"
     case = make(terms)
     case["status"][:, 0, 0] = BAD
-    if "kernel" in terms:  # its charge reaches others, so it is one behind the rim
-        case["kernel"] = np.eye(3)[1:2].T @ np.eye(3)[1:2]
+    # Its charge reaches others, so the kernel is one that spreads nothing.
+    case["kernel"] = np.eye(3)[1:2].T @ np.eye(3)[1:2]
     known = build(case, terms).given(case["data"], case["status"]).log_prob
-    at = (..., 1, 1) if "kernel" in terms else (..., 0, 0)
-    case["size"][at] = case["parts"][at] = np.nan
+    case["size"][..., 1, 1] = case["parts"][..., 1, 1] = np.nan
     found = build(case, terms).given(case["data"], case["status"]).log_prob
     np.testing.assert_allclose(found, known, rtol=1e-13)
+
+
+def test_a_grain_may_be_stated_by_the_kernel_that_makes_it():
+    """Fails if a kernel passes for a correlation, which reaches 1.4 times less far."""
+    case = make("grain")
+    found = Grain.from_kernel(case["smoothing"]).correlation
+    np.testing.assert_allclose(found, case["grain"], atol=1e-14)
+    with pytest.raises(TypeError):
+        Grain(case["grain"])
 
 
 def test_a_grain_of_a_stated_width_falls_as_a_normal_curve():
@@ -359,17 +442,145 @@ def test_a_derivative_in_the_size_follows_the_dense_law(terms):
     np.testing.assert_allclose(again, curved, rtol=1e-3)
 
 
+def test_a_solve_has_slopes_in_what_it_is_asked():
+    """Fails if a slope in the images alone, with the law held, raises or is zero."""
+    case = make("grain")
+    scored = build(case, "grain").given(case["data"], case["status"])
+
+    def asked(t):
+        return jnp.sum(scored.solve(t * IMAGES) * IMAGES[..., ::-1])
+
+    known = asked(1.0)
+    for found in (jax.grad(asked)(0.3), jax.jacfwd(asked)(0.3)):
+        np.testing.assert_allclose(found, known, rtol=1e-12)
+
+
+ALIKE = Table(jnp.ones((2, 2)), (1, 2))
+
+
+def of_two_pixels(size, loads=None, shares=1.0, limits=None):
+    """Return a law of exposures of two pixels that are alike, with a noise of one."""
+    size = jnp.asarray(size)[:, None, :]
+    noise = GridNoise(jnp.ones(size.shape), jnp.zeros(size.shape))
+    image = Patterns(size, loads, parts=[PatternPart(shares, ALIKE)], limits=limits)
+    none = Gaussian((), jnp.zeros(0), jnp.zeros((0, 0)))
+    status = jnp.zeros(size.shape, jnp.int32)
+    empty = jnp.zeros((*size.shape, 0))
+    return SetLaw(
+        jnp.zeros(size.shape), status, noise, image, empty, none, ((),) * len(size)
+    )
+
+
+def test_a_direction_above_the_noise_counts_beside_a_large_one():
+    """Two patterns differ by five times the noise in one exposure of two.
+
+    They are 2e13 times as bright in what they have in common. Fails if a direction is
+    dropped for being small beside another one.
+    """
+    size, loads = np.full((2, 2), 1e7), np.array([[1.0, 1.0], [0.0, 5e-7]])
+    data = np.array([[1.0, 1.0], [2.0, 2.0]])
+    law = of_two_pixels(size, loads)
+    light = np.kron(loads @ loads.T, np.ones((2, 2))) * 1e14
+    # Along the common pattern everything is taken, and the second exposure is what is
+    # left: 2 pixels with a variance of 25 in common and a noise of 1.
+    solved = law.given(data[:, None], 0).solve(data[:, None, :, None])[1, 0, :, 0]
+    wanted = np.linalg.solve(np.eye(4) + light, data.ravel())[2:]
+    np.testing.assert_allclose(solved, wanted, rtol=1e-3)
+    np.testing.assert_allclose(solved, 2 / (1 + 2 * 25 / 2), rtol=1e-3)
+
+
+def test_a_small_size_has_the_slope_of_the_density():
+    """Two pixels with the sizes ``t`` and 1 go together, and read 1 and 2.
+
+    Fails if the slope and the curvature of the density are lost beside a size that is
+    small.
+    """
+    data = jnp.array([[[1.0, 2.0]]])
+
+    def said(t):
+        return of_two_pixels(jnp.stack((t, 1.0))[None]).given(data, 0).log_prob
+
+    def wanted(t):
+        covariance = jnp.array([[1 + t**2, t], [t, 2.0]])
+        miss = data.ravel() @ jnp.linalg.solve(covariance, data.ravel())
+        return -0.5 * miss - 0.5 * jnp.linalg.slogdet(covariance)[1]
+
+    for slope in (jax.grad, lambda f: jax.grad(jax.grad(f))):
+        found, known = (
+            jax.jit(jax.vmap(slope(f)))(jnp.array([1e-4, 1e-2])) for f in (said, wanted)
+        )
+        np.testing.assert_allclose(found, known, rtol=1e-7)
+
+
+@pytest.mark.parametrize("kernel", [None, np.outer([0.0, 1, 0], [0.0, 1, 0])])
+def test_32_bits_have_one_law_for_scores_and_draws(kernel):
+    """Pixels that are all but alike differ by one share of their variance everywhere.
+
+    In 32 bits rounding hides what tells such pixels apart, so each has a share for
+    itself. Fails if a draw or a score has more or less of it than the covariance says,
+    or if it is not small.
+    """
+    rim = 0 if kernel is None else 1
+    grid, frame = (1, 12 + 2 * rim, 12 + 2 * rim), (1, 12, 12)
+    bend = np.zeros((*frame, 1))  # a contrast that is zero for a slope
+    bend[0, 5, 5:8, 0] = np.array([1, -2, 1]) / 6**0.5
+    inside = np.pad(bend, ((0, 0), (rim, rim), (rim, rim), (0, 0)))
+    with jax.enable_x64(False):
+        parts = [PatternPart(1.0, Grain.from_width(30.0))]
+        image = Patterns(jnp.full(grid, 100.0), parts=parts)
+        assert image.size.dtype == jnp.float32
+        share = float(np.vdot(inside, image.covary(jnp.array(inside)))) / 1e4
+        assert 0 < share < 1e-4
+        drawn = np.asarray(image.links().draw(jax.random.key(1), 100))
+        seen = np.mean(np.diff(drawn, 2, axis=2) ** 2) / 6
+        np.testing.assert_allclose(seen, share, rtol=0.05)
+        noise = GridNoise(jnp.ones(grid), jnp.zeros(frame), kernel)
+        none = Gaussian((), jnp.zeros(0), jnp.zeros((0, 0)))
+        zero, empty = jnp.zeros(frame), jnp.zeros((*frame, 0))
+        law = SetLaw(zero, jnp.zeros(frame, int), noise, image, empty, none, [()])
+        solved = law.given(zero, 0).solve(jnp.array(bend))
+    np.testing.assert_allclose(np.vdot(bend, solved), 1 / (1 + 1e4 * share), rtol=0.1)
+
+
+def test_what_a_law_says_of_its_light_is_one_covariance():
+    """The variance, the product with images, the score and a draw agree.
+
+    With a limit, and with a pixel in which no part has a size: it goes with no other.
+    Fails if one of them leaves such a pixel without light, or the limit out.
+    """
+    size, limits = np.array([[2.0, 3.0], [1.0, 2.0]]), np.full((2, 1, 1, 2), 3.0)
+    law = of_two_pixels(size, shares=np.array([[0.0, 1.0]]), limits=limits)
+    images = jnp.eye(4).reshape(2, 1, 2, 4)
+    light = np.asarray(law.covary_image(images)).reshape(4, 4)
+    known = np.zeros((4, 4))
+    for p in range(2):
+        at = np.ix_([p, p + 2], [p, p + 2])
+        known[at] = np.outer(size[:, p], size[:, p]) + 9.0
+    np.testing.assert_allclose(light, known, atol=1e-9)
+    np.testing.assert_allclose(law.variance.ravel(), 1 + known.diagonal(), rtol=1e-12)
+    solved = law.given(np.zeros((2, 1, 2)), 0).solve(images)
+    wanted = np.linalg.inv(np.eye(4) + known)
+    np.testing.assert_allclose(np.reshape(solved, (4, 4)), wanted, atol=1e-9)
+    drawn = law.image.sample
+    keys = jax.random.split(jax.random.key(4), 40_000)
+    seen = np.cov(np.asarray(jax.vmap(drawn)(keys)).reshape(-1, 4).T)
+    np.testing.assert_allclose(seen, known, atol=0.05 * known.max())
+
+
 def test_what_does_not_fit_is_refused():
     """A frame that is too large is refused before anything is allocated, in words."""
     size = jnp.ones((2, 300, 300))
     with pytest.raises(MemoryLimit, match=r"90000 pixels.*121 GiB.*36\d\d\d pixels"):
-        Patterns(size, parts=[Part(1.0, Grain(jnp.eye(1)))])
-    with pytest.raises(ValueError, match="odd by odd"):
-        Grain(jnp.ones((3, 4)))
-    with pytest.raises(ValueError, match="no pattern has these correlations"):
-        Grain(jnp.array([[0.9, 1.0, 0.9]]))
-    with pytest.raises(ValueError, match=r"a table of \(4, 4\).* has 90000 pixels"):
-        TabulatedGrain(jnp.eye(4)).on((300, 300))
+        Patterns(size, parts=[PatternPart(1.0, Grain(correlation=jnp.eye(1)))])
+    for table, why in (
+        (np.ones((3, 4)), "odd by odd"),
+        ([[0.9, 1.0, 0.9]], "no pattern has these correlations"),
+        ([[0.0, -1.0, 0.0]], "no pattern has these correlations"),
+        ([[0.0, 1.0, 0.8]], "the same for a step and its opposite"),
+        ([[np.nan, 1.0, np.nan]], "the same for a step and its opposite"),
+    ):
+        with pytest.raises(ValueError, match=why):
+            Grain(correlation=table)
     with pytest.raises(ValueError, match="limits need an image for each of 2"):
         Patterns(size, limits=jnp.ones((3, 1, 300, 300)))
     with pytest.raises(ValueError, match="loads needs a row for each of 2 exposures"):
@@ -377,16 +588,3 @@ def test_what_does_not_fit_is_refused():
     for terms in ("free kernel", "grain limits kernel"):
         with pytest.raises(ValueError, match="cannot be left out where neighboring"):
             build(make(terms), terms)
-
-
-def test_zero_load_has_zero_variance_slope():
-    """Fails if an unused pattern gives a NaN variance derivative after coupling.
-
-    One unit pixel with unit gain has variance load squared, plus fixed noise.
-    """
-
-    def variance(load):
-        image = Patterns(jnp.ones((1, 1, 1)), load.reshape(1, 1))
-        return next(image.alike((1, 1)))[1].sum()
-
-    assert jax.grad(variance)(jnp.array(0.0)) == 0.0

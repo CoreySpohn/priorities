@@ -46,13 +46,12 @@ PARTS = {
     "Factor",
     "Grain",
     "GridNoise",
-    "Part",
     "Path",
+    "PatternPart",
     "Patterns",
     "Process",
     "ReadOffsets",
     "Scored",
-    "TabulatedGrain",
 }
 STATUS = {"INACCURATE", "INVALID_VARIANCE"}
 FUNCTIONS = {

@@ -460,7 +460,7 @@ class SetLaw(AbstractLaw):
         if noise.kernel is None:
             return total + image.variance
         # What a pixel reads is a sum over near ones, which a grain makes alike.
-        for step, both in image.alike(noise.kernel.shape):
+        for step, both in image.covariance_near(noise.kernel.shape):
             share = noise.kernel * moved(noise.kernel, [-n for n in step])
             total = total + noise._read(both, share)
         return total
@@ -514,8 +514,8 @@ class SetLaw(AbstractLaw):
         """Apply the covariance that ``image`` adds to the data to some images.
 
         It is linear in that covariance, so its derivative in a number of ``image`` is
-        what a change of the number does. Patterns of unknown size and limits are left
-        out.
+        what a change of the number does. Patterns of unknown size are left out, as in
+        :attr:`variance`.
 
         Args:
             images: Shape ``(E, ny, nx, n)``.
@@ -546,8 +546,8 @@ class SetLaw(AbstractLaw):
         The score is refused, with negative infinity, when the model does not predict
         a recorded pixel or gives it an invalid variance. A model could otherwise win by
         predicting less. A value that is not finite is not hidden: it makes the score
-        NaN, also where the model does not predict the pixel. ``Scored.status`` holds
-        every reason.
+        NaN, also where the model does not predict the pixel. So does a size of a
+        pattern in a pixel that counts. ``Scored.status`` holds every reason.
 
         With a coupling the log density has an error. ``Scored.error`` states it, and
         the score is refused above 0.01.
@@ -582,6 +582,8 @@ class SetLaw(AbstractLaw):
         """
         used, reason, broken = self._words(data, words)
         noise, image = self._reaching(used)
+        if image is not None:
+            broken = broken | ~image.is_finite
         pixels = pixel_root(noise, image, used)
         units = jnp.eye(len(self.belief.names), dtype=self.mean.dtype)
         changes = self._respond(units[:, read])

@@ -38,8 +38,6 @@ from jax import Array
 from jax.lax import stop_gradient
 from jax.scipy.linalg import cho_solve, solve_triangular
 
-from priorities._patterns import lifted
-
 # How far a chain looks back, in units of the reach of the kernel.
 _LOOK_BACK = 3
 # How far apart two pixels of the shared image are linked, in the same units. The
@@ -56,6 +54,8 @@ _BLOCK = 2048
 _DRAWS = 4
 # Square of the sine of an angle below which a direction lies in the span of others.
 _ONE_LINE = 1e-12  # tol: algorithm, a table whose columns are one line but for rounding
+# Variance of a direction, in units of the noise, below which it says nothing.
+_SILENT = 1e-6  # tol: statistical, it moves a log density by less
 
 
 def pixel_root(noise, image, good):
@@ -720,7 +720,7 @@ class _PatternRoot(_DenseRoot):
         self.inner, self.image, self.links = inner, image, None
         links = image.links()
         if links is not None:
-            matrix = lifted(_matrix_of(links), jnp.max(links.most()))
+            matrix = _matrix_of(links)
             self.links = _lower(matrix, _factor(matrix))
         matrix = self._read()
         factor = _factor(matrix)
@@ -844,9 +844,11 @@ class _LinkedRoot(eqx.Module):
 def _straighten(columns):
     """Split the columns ``(E, ny, nx, M)`` of each pixel into ``Q`` and ``R``.
 
-    A column that lies along those before it gives zeros in both.
+    A column that lies along those before it gives zeros in both. It does where what is
+    left of it is rounding, or is small beside it and beside the noise too.
     """
     count = columns.shape[-1]
+    rounded = (16 * jnp.finfo(columns.dtype).eps) ** 2
     done, sizes = [], []
     for m in range(count):
         rest, along = columns[..., m], [jnp.zeros(columns.shape[1:3])] * count
@@ -854,7 +856,9 @@ def _straighten(columns):
             along[k] = jnp.sum(unit * rest, axis=0)
             rest = rest - unit * along[k]
         length2 = jnp.sum(rest**2, axis=0)
-        new = length2 > _ONE_LINE * jnp.sum(columns[..., m] ** 2, axis=0)
+        whole = jnp.sum(columns[..., m] ** 2, axis=0)
+        least = jnp.minimum(_ONE_LINE * whole, _SILENT)
+        new = length2 > jnp.maximum(rounded * whole, least)
         length = jnp.sqrt(jnp.where(new, length2, 1.0))
         done.append(jnp.where(new, rest / length, 0.0))
         along[m] = jnp.where(new, length, 0.0)
@@ -905,9 +909,10 @@ def _divide(system, factor, values):
 def _slope_of_divide(primals, tangents):
     system, factor, _ = primals
     seen = _divide(*primals)
-    back = _divide_transposed(system, factor, seen)
-    change = _change(system, tangents[0], back)
-    more = change if tangents[2] is None else tangents[2] + change
+    more = tangents[2]
+    if jax.tree.leaves(tangents[0]):
+        back = _divide_transposed(system, factor, seen)
+        more = _plus(more, _change(system, tangents[0], back))
     return seen, _divide_change(system, factor, more, transposed=False)
 
 
@@ -920,17 +925,21 @@ def _divide_transposed(system, factor, values):
 @_divide_transposed.def_jvp
 def _slope_of_divide_transposed(primals, tangents):
     system, factor, _ = primals
-    seen = _divide_transposed(*primals)
-    change = _change(system, tangents[0], seen)
-    change = _divide_change(system, factor, change, transposed=False)
-    more = change if tangents[2] is None else tangents[2] + change
+    seen, more = _divide_transposed(*primals), tangents[2]
+    if jax.tree.leaves(tangents[0]):
+        change = _change(system, tangents[0], seen)
+        change = _divide_change(system, factor, change, transposed=False)
+        more = _plus(more, change)
     return seen, _divide_change(system, factor, more, transposed=True)
+
+
+def _plus(tangent, change):
+    """Add a change to a tangent, which is None where the values themselves stay."""
+    return change if tangent is None else tangent + change
 
 
 def _change(system, tangent, values):
     """Return minus half of what a change of ``B`` makes of some values."""
-    if not jax.tree.leaves(tangent):
-        return 0.0
     _, change = eqx.filter_jvp(lambda x: _apply(x, values), (system,), (tangent,))
     return -0.5 * change
 

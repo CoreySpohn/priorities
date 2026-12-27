@@ -29,9 +29,8 @@ from priorities._patterns import (
     AbstractGrain,
     AbstractLinks,
     Grain,
-    Part,
+    PatternPart,
     Patterns,
-    TabulatedGrain,
 )
 from priorities._process import Path, Process
 from priorities._records import (
@@ -76,8 +75,8 @@ __all__ = [
     "Mixture",
     "MultivariateNormal",
     "Normal",
-    "Part",
     "Path",
+    "PatternPart",
     "Patterns",
     "Process",
     "QuadraticLight",
@@ -85,7 +84,6 @@ __all__ = [
     "ReadOffsets",
     "Scored",
     "SetLaw",
-    "TabulatedGrain",
     "TruncatedDistribution",
     "Uniform",
     "WeightedCounts",
