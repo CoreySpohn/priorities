@@ -37,6 +37,8 @@ _solve_lower = jnp.vectorize(
 
 def _mixture_index(key, logits, shape):
     """Draw a component with JAX's categorical Gumbel modes."""
+    # What all weights share says nothing, and large it rounds the noise away.
+    logits = jax.nn.log_softmax(logits, -1)
     dtype = logits.dtype
     if dtype != jnp.float32:
         return jax.random.categorical(key, logits, shape=shape)

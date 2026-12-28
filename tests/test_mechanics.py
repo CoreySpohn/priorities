@@ -277,6 +277,18 @@ def test_mixture_preserves_jax_categorical_draws(name, high, dists, precision):
         jax.config.update(option, previous)
 
 
+def test_a_factor_on_all_weights_changes_no_draw():
+    """Fails if a log weight that all components share drowns the noise of the draw.
+
+    Weights are relative, so a mixture with every log weight raised by the same number
+    is the same law. At 1e20 the noise was lost, and every draw came from the first.
+    """
+    parts, key = pr.Uniform([-2.0, 1.0], [-1.0, 2.0]), jax.random.key(0)
+    even, raised = (pr.Mixture([x, x], parts).sample(key, (64,)) for x in (0.0, 1e20))
+    np.testing.assert_array_equal(raised, even)
+    assert 0 < jnp.sum(even > 0) < 64
+
+
 def test_parameters_are_array_leaves_and_do_not_retrace():
     """A two-parameter distribution has two leaves, and new values reuse one trace.
 
