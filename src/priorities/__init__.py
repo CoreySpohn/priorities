@@ -15,6 +15,7 @@ except ImportError:  # pragma: no cover - source tree without a generated versio
     except PackageNotFoundError:
         __version__ = "0.0.0+unknown"
 
+from priorities._calibration import Calibration
 from priorities._chances import (
     AbstractSum,
     IndependentSum,
@@ -64,6 +65,7 @@ __all__ = [
     "AbstractLinks",
     "AbstractSum",
     "Beta",
+    "Calibration",
     "Factor",
     "Gaussian",
     "Grain",

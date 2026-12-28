@@ -43,6 +43,7 @@ LAWS = {
 PARTS = {
     "AbstractGrain",
     "AbstractLinks",
+    "Calibration",
     "Factor",
     "Grain",
     "GridNoise",

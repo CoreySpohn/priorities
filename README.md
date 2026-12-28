@@ -274,9 +274,57 @@ assert round(float(pr.chi_square_sd(37.0, 5.0, 10.0)), 1) == 4.7
 Each group keeps its own grid, noise and unknown per pixel, and the groups share the
 unknowns of the belief alone.
 
-Start the next law from `scored.belief` to add more exposures: two calls equal one. The
-unknown of each pixel ends with the call, so exposures that share an `image` go in one
-law.
+Start the next law from `scored.belief` to add exposures with independent images.
+The unknown of each pixel ends with the call, so exposures that share an `image`
+go in one law.
+
+### Reusing a pixel calibration
+
+Use `Calibration` when the next observation sees the same uncertain pixels.
+It assumes independent Gaussian noise plus one independent offset per row and
+exposure. The response gives the change in a record per unit of each pixel
+coefficient. For example, a fractional gain multiplies the light, and a small
+shift of a pixel center multiplies its spatial derivative. For data summed
+in electrons, a fixed charge per ramp multiplies the number of ramps,
+independent of the duration of a ramp. Use float64.
+
+```python
+import jax.numpy as jnp
+from hwoutils.precision import enable_x64
+
+import priorities as pr
+
+enable_x64()
+light = jnp.arange(1.0, 25.0).reshape(3, 2, 4)
+dy, dx = jnp.gradient(light, axis=(1, 2))
+ramps = jnp.broadcast_to(jnp.array([1, 2, 3])[:, None, None], light.shape)
+response = jnp.stack((light, dx, dy, ramps), axis=-1)
+prior = pr.Calibration(
+    jnp.zeros((2, 4, 4)),
+    jnp.broadcast_to(jnp.diag(jnp.array([0.02, 0.01, 0.01, 2.0])), (2, 4, 4, 4)),
+)
+data = 0.01 * light  # Observed minus nominal, in electrons
+variance = light + 1.0
+row_sd = jnp.ones(3)
+learned, log_refs = prior.given(data[:2], response[:2], variance[:2], row_sd[:2])
+updated, log_target = learned.given(data[2:], response[2:], variance[2:], row_sd[2:])
+```
+
+`log_target` is the normalized conditional log density. The two scores add to
+the score of the whole stack. Keep the entire calibration, since its
+`covariance` property gives just the diagonal pixel blocks. To include optical
+modes, supply their `Gaussian` as `belief` and their derivatives as `slopes`
+in the same name order in both calls. The row offsets connect pixels within a
+row, and uncertainty in the modes can connect different rows. The row root
+grows by one column per exposure. Use the same detector grid throughout.
+
+For a fit that changes a prior width or a shared nonlinear parameter,
+recompute the dependent calls from the original prior inside the fit.
+Keeping the first answer fixed would omit its response to the change.
+The calculation stacks all named slopes and their whitened columns.
+For example, 40 exposures of 80 by 80 pixels and 14,000 named slopes
+take 28.672 GB in float64 for the slopes alone. Use this method with
+few common modes or small grids.
 
 ## The chance of a sum
 
