@@ -263,9 +263,13 @@ class MultivariateNormal(AbstractDistribution):
             Batch log densities, with negative infinity for invalid parameters.
         """
         self, value = at_one_precision(self, value)
-        z = self._whiten(value)
+        # Do not feed infinite coordinates through a triangular solve:
+        # a zero coefficient times infinity can poison the other coordinates.
+        finite = jnp.all(jnp.isfinite(value), axis=-1)
+        z = self._whiten(jnp.where(finite[..., None], value, 0.0))
         log_det = jnp.sum(jnp.log(self._diagonal()), -1)
         out = -0.5 * jnp.sum(z**2, -1) - log_det - z.shape[-1] * log_sqrt_2pi
+        out = jnp.where(finite, out, -jnp.inf)
         status = self._status(out, value)
         return jnp.where(status == 0, out, status)
 

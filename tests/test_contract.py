@@ -473,3 +473,12 @@ def test_mixture_refuses_the_maps_it_lacks(dists):
         dists["mixture"].icdf(0.5)
     with pytest.raises(NotImplementedError, match="event axis"):
         dists["event_mixture"].cdf(jnp.zeros(3))
+
+
+def test_normal_density_at_infinite_event_coordinates():
+    """Independent normal factors give zero density in either order."""
+    law = pr.MultivariateNormal(jnp.zeros(2), jnp.eye(2))
+    points = jnp.array([[-jnp.inf, 0.0], [0.0, -jnp.inf]])
+    out, slope = jax.vmap(jax.value_and_grad(law.log_prob))(points)
+    np.testing.assert_array_equal(out, [-np.inf, -np.inf])
+    np.testing.assert_array_equal(slope, np.zeros((2, 2)))
