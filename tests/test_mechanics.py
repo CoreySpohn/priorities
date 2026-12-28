@@ -169,6 +169,14 @@ def test_event_normal_accepts_integral_inputs(precision, compiled):
         np.testing.assert_array_equal(actual, [expected])
 
 
+def test_an_event_needs_all_of_its_coordinates():
+    """Fails if one number is taken for both coordinates of an event."""
+    law = pr.MultivariateNormal([0.0, 0.0], jnp.eye(2))
+    for ask in (law.log_prob, law.cdf, law.icdf):
+        with pytest.raises(ValueError, match="2 coordinates"):
+            ask(jnp.array([0.25]))
+
+
 @pytest.mark.parametrize("compiled", [False, True])
 def test_safe_logs_use_the_precision_of_the_input(precision, compiled):
     """Safe logarithms evaluate integers at the parameters' precision.

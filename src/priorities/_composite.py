@@ -237,12 +237,15 @@ class MultivariateNormal(AbstractDistribution):
     def _mask(self, out, arg):
         return _mask_fill(self._status(out, arg)[..., None] == 0, out, jnp.nan)
 
-    def _whiten(self, value):
+    def _check_event(self, value):
         if value.shape[-1:] != self.loc.shape[-1:]:
             raise ValueError(
                 f"expected points with {self.loc.shape[-1]} coordinates on the last "
                 f"axis, got shape {value.shape}"
             )
+
+    def _whiten(self, value):
+        self._check_event(value)
         return _solve_lower(self.scale_tril, value - self.loc)
 
     def _coloured(self, u: Array) -> Array:
@@ -284,6 +287,7 @@ class MultivariateNormal(AbstractDistribution):
             Coloured normal quantiles, with NaN for invalid coordinates.
         """
         self, q = at_one_precision(self, q)
+        self._check_event(q)
         inside = _mask_fill((q >= 0) & (q <= 1), q, jnp.nan)
         z = ndtri(inside)[..., None, :]
         # An infinite quantile does not reach a coordinate with a coefficient of zero.
