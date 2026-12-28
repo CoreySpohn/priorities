@@ -222,6 +222,8 @@ class MultivariateNormal(AbstractDistribution):
         """
         triangular = jnp.all(jnp.triu(self.scale_tril, 1) == 0, (-2, -1))
         valid = triangular & jnp.all(self._diagonal() > 0, -1)
+        valid = valid & jnp.all(jnp.isfinite(self.scale_tril), (-2, -1))
+        valid = valid & jnp.all(jnp.isfinite(self.loc), -1)
         dtype = own_dtype(self)
         high = jnp.where(valid[..., None], dtype.type(jnp.inf), dtype.type(jnp.nan))
         high = jnp.broadcast_to(high, jnp.broadcast_shapes(self.loc.shape, high.shape))

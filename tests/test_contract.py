@@ -363,6 +363,11 @@ INVALID = {
     "multivariate_normal": (lambda m: m.scale_tril, -np.array(CHOLESKY)),
     # An entry just above the diagonal, as in a covariance or a transposed root.
     "multivariate_normal, full": (lambda m: m.scale_tril, np.eye(3) + np.eye(3, k=1)),
+    "multivariate_normal, endless": (lambda m: m.loc, [0.1, np.inf, 3.0]),
+    "multivariate_normal, endless root": (
+        lambda m: m.scale_tril,
+        [[1.0, 0.0, 0.0], [np.inf, 2.0, 0.0], [-0.3, 0.1, 0.7]],
+    ),
     "event_mixture": (lambda m: m.mixing_logits, [-np.inf, -np.inf]),
 }
 
