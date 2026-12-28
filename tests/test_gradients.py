@@ -216,3 +216,13 @@ def test_infinite_cuts_preserve_the_open_ends(dists, precision):
     np.testing.assert_allclose(
         pr.to_real(cuts, value), x, rtol=0, atol=float(ulps(8, precision.type(1)))
     )
+
+
+def test_zero_gradient_beyond_both_cuts():
+    """An excluded point cannot affect the gradient of the location."""
+
+    def logp(loc, value):
+        return pr.TruncatedDistribution(pr.Normal(loc, 1.0), -1.0, 1.0).log_prob(value)
+
+    for x in (-jnp.inf, jnp.inf):
+        np.testing.assert_array_equal(jax.grad(logp, (0, 1))(0.0, x), [0.0, 0.0])

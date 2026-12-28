@@ -142,8 +142,10 @@ class TruncatedDistribution(AbstractDistribution):
         """
         self, value = at_one_precision(self, value)
         low, high = self.support()
-        out = self.base_dist.log_prob(value) - jnp.log(self._mass()[1])
-        return finish(self, out, value, (value >= low) & (value <= high), -jnp.inf)
+        inside = (value >= low) & (value <= high)
+        safe = jnp.where(inside, value, 0.0)
+        out = self.base_dist.log_prob(safe) - jnp.log(self._mass()[1])
+        return finish(self, out, value, inside, -jnp.inf)
 
     sample = sample_by_quantile
 
