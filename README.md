@@ -355,9 +355,8 @@ The docstring of `check_scores` says what the test cannot see.
 
 ## Adding a distribution
 
-Subclass `AbstractDistribution` when the mathematics is new, and implement the five
-methods. A named prior that only fixes the parameters of an existing record
-is a function returning that record, not a class:
+A named prior that only fixes the parameters of an existing record is a function that
+returns the record, and no class:
 
 ```python
 import priorities as pr
@@ -371,10 +370,69 @@ def kipping_eccentricity():
 assert isinstance(kipping_eccentricity(), pr.Beta)
 ```
 
-`priorities.testing.check_distribution(distribution, key)` checks that the draws, the inverse CDF
-and the support of a distribution agree with its density without restating any
-formula, so it applies unchanged to a new subclass. It needs no reference
-code; pin the absolute scale of `log_prob` against one separately.
+Subclass `AbstractDistribution` when the mathematics is new. It takes three class attributes
+and five methods. The attributes are static, because a sampler reads them before it traces
+anything:
+
+| Attribute | What it says |
+| --- | --- |
+| `event_dim` | 0 for a distribution of single numbers, 1 for one of vectors |
+| `bounds` | which sides of the support end: `"real"` (none), `"lower"`, `"upper"` or `"interval"` (both) |
+| `has_icdf` | whether `cdf` and `icdf` exist and undo each other |
+
+Here is a density that falls in a straight line from zero to `high`. Its CDF is
+`1 - (1 - x)**2` with `x = value / high`.
+
+```python
+from typing import ClassVar
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import priorities as pr
+from hwoutils.leaves import as_float_leaf
+from priorities.testing import check_distribution
+
+jax.config.update("jax_enable_x64", True)
+
+
+class Falling(pr.AbstractDistribution):
+    """A density that falls in a straight line from zero to ``high``."""
+
+    high: jax.Array = eqx.field(converter=as_float_leaf)
+    event_dim: ClassVar[int] = 0
+    bounds: ClassVar[str] = "interval"
+    has_icdf: ClassVar[bool] = True
+
+    def support(self):
+        return jnp.zeros_like(self.high), self.high
+
+    def log_prob(self, value):
+        x = value / self.high
+        inside = (x >= 0) & (x <= 1)
+        # The logarithm sees a legal number outside too, or its slope there is NaN.
+        log_density = jnp.log(2 / self.high) + jnp.log1p(-jnp.where(inside, x, 0.0))
+        return jnp.where(jnp.isnan(x), jnp.nan, jnp.where(inside, log_density, -jnp.inf))
+
+    def sample(self, key, sample_shape=()):
+        return self.icdf(jax.random.uniform(key, (*sample_shape, *self.high.shape)))
+
+    def cdf(self, value):
+        x = jnp.clip(value / self.high, 0, 1)
+        return x * (2 - x)
+
+    def icdf(self, q):
+        q = jnp.where((q >= 0) & (q <= 1), q, jnp.nan)
+        return self.high * q / (1 + jnp.sqrt(1 - q))
+
+
+check_distribution(Falling(0.75), jax.random.key(0))
+```
+
+`check_distribution(distribution, key)` raises unless the draws, the inverse CDF and the support
+agree with the density. It restates no formula, so it applies unchanged to a new subclass. It needs
+no reference code; pin the absolute scale of `log_prob` against one separately. An instance goes
+wherever a prior is asked for, such as the eccentricity of `skyscapes.population.OrbitLaw`.
 
 ## Scope
 

@@ -172,6 +172,14 @@ def test_event_normal_accepts_integral_inputs(precision, compiled):
         np.testing.assert_array_equal(actual, [expected])
 
 
+def test_an_event_needs_all_of_its_coordinates():
+    """Fails if one number is taken for both coordinates of an event."""
+    law = pr.MultivariateNormal([0.0, 0.0], jnp.eye(2))
+    for ask in (law.log_prob, law.cdf, law.icdf):
+        with pytest.raises(ValueError, match="2 coordinates"):
+            ask(jnp.array([0.25]))
+
+
 @pytest.mark.parametrize("compiled", [False, True])
 def test_safe_logs_use_the_precision_of_the_input(precision, compiled):
     """Safe logarithms evaluate integers at the parameters' precision.
@@ -294,6 +302,18 @@ def test_mixture_preserves_jax_categorical_draws(name, high, dists, precision):
         jax.config.update(option, previous)
 
 
+def test_a_factor_on_all_weights_changes_no_draw():
+    """Fails if a log weight that all components share drowns the noise of the draw.
+
+    Weights are relative, so a mixture with every log weight raised by the same number
+    is the same law. At 1e20 the noise was lost, and every draw came from the first.
+    """
+    parts, key = pr.Uniform([-2.0, 1.0], [-1.0, 2.0]), jax.random.key(0)
+    even, raised = (pr.Mixture([x, x], parts).sample(key, (64,)) for x in (0.0, 1e20))
+    np.testing.assert_array_equal(raised, even)
+    assert 0 < jnp.sum(even > 0) < 64
+
+
 def test_parameters_are_array_leaves_and_do_not_retrace():
     """A two-parameter distribution has two leaves, and new values reuse one trace.
 
@@ -329,7 +349,7 @@ def test_integer_parameters_draw_floating_values():
     Fails if a draw takes the integer dtype of the parameters.
     """
     whole = pr.Uniform(0, 1)
-    assert whole.sample(jax.random.key(0)).dtype == jnp.float64
+    assert whole.sample(jax.random.key(0)).dtype == jnp.result_type(float)
 
 
 def test_no_dist_or_array_exists_at_import():
