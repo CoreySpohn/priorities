@@ -72,7 +72,7 @@ def test_quantile_derivative_is_the_reciprocal_density(unit_dist, precision):
     """d icdf / du equals 1 / pdf at the returned value.
 
     Fails if the derivative through the Beta root search is the exact zero
-    that autodiff gives for a bisection loop, which would silently remove
+    that autodiff gives for a search in a loop, which would silently remove
     reparameterized gradients of a truncated draw. Allow 64 rounding units
     at one for the inverse special functions and the density normalization.
     """
@@ -100,7 +100,7 @@ def test_beta_shape_gradients(dists):
     np.testing.assert_allclose(
         got, expected, rtol=0, atol=float(ulps(32, jnp.maximum(1.0, jnp.abs(expected))))
     )
-    with pytest.raises(ValueError, match="not differentiable in its shapes"):
+    with pytest.raises(ValueError, match=r"[Bb]etainc"):
         jax.grad(lambda shape: pr.Beta(shape, b).icdf(0.3))(a)
     with pytest.raises(ValueError, match=r"[Bb]etainc"):
         jax.grad(lambda cut: cut.log_prob(value))(dists["truncated_beta"])

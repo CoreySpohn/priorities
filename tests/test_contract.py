@@ -229,6 +229,18 @@ def test_beta_quantile_keeps_the_lower_tail_for_a_small_shape():
     assert float(jnp.max(icdf_round_trip(pr.Beta(0.2, 3.03)))) < 1e-11
 
 
+def test_a_beta_quantile_that_underflows_is_inside_the_law(precision):
+    """Fails if a draw lands on zero, where a law with an open end has no density.
+
+    With a shape of 0.01 the quantile of 1e-10 is 1e-1000, which no float holds.
+    """
+    law = pr.Beta(0.01, 3.03)
+    cut = pr.TruncatedDistribution(law, high=0.5)
+    for dist in (law, cut):
+        lowest = dist.icdf(precision.type(1e-10))
+        assert lowest > 0 and jnp.isfinite(dist.log_prob(lowest))
+
+
 class Logistic(pr.AbstractDistribution):
     """A distribution defined outside the library, without a distribution function."""
 
