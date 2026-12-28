@@ -511,6 +511,9 @@ class Patterns(eqx.Module):
         size, links = self.size, self.links()
         ky, kx = (1, 1) if links is None else reach
         for step in product(range(1 - ky, ky), range(1 - kx, kx)):
+            if step == (0, 0):
+                yield step, self.variance
+                continue
             both = power * size * moved(size, step)
             if links is not None:
                 both = both * links.between(step)

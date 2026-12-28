@@ -588,3 +588,10 @@ def test_what_does_not_fit_is_refused():
     for terms in ("free kernel", "grain limits kernel"):
         with pytest.raises(ValueError, match="cannot be left out where neighboring"):
             build(make(terms), terms)
+
+
+def test_zero_step_includes_independent_limits():
+    """Two independent contributions of sizes 3 and 4 give variance 25."""
+    p = Patterns([[[3.0]]], limits=[[[[4.0]]]])
+    near = dict(p.covariance_near((1, 1)))
+    np.testing.assert_array_equal(near[0, 0], [[[25.0]]])
