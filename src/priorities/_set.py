@@ -267,7 +267,7 @@ class GridNoise(eqx.Module):
         return couple_transposed(weights, self.kernel, self.before.shape[1:])
 
     def covary(self, x: Array) -> Array:
-        """Apply the covariance of coupled noise, without the offsets.
+        """Apply the covariance of the noise of the pixels, without the offsets.
 
         Args:
             x: Images ``(E, ny, nx, n)``.
@@ -275,6 +275,8 @@ class GridNoise(eqx.Module):
         Returns:
             Images of the same shape.
         """
+        if self.kernel is None:
+            return self._independent[..., None] * x
         charge = self.charge_weights(x)
         light = couple(self.before[..., None] * charge, self.kernel, x.shape[1:3])
         return light + self.after[..., None] * x

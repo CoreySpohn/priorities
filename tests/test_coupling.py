@@ -246,6 +246,19 @@ def test_scoring_equals_the_dense_covariance(terms, margin, integrations):
             np.testing.assert_allclose(got, want, 0, 1e-11 if exact else 1e-7)
 
 
+@pytest.mark.parametrize("terms, margin", [("", 0), ("kernel", 1)])
+def test_the_noise_applied_to_images_is_its_covariance(terms, margin):
+    """Applied to one image for each pixel, the noise gives its matrix, coupled or not.
+
+    Fails if noise without a coupling cannot be applied, or if a part of it is lost.
+    """
+    case = make(margin=margin)
+    size = case["mean"].size
+    images = jnp.eye(size).reshape(*SHAPE, size)
+    applied = build(case, terms).noise.covary(images).reshape(size, size)
+    np.testing.assert_allclose(applied, dense(case, terms)[1], rtol=1e-13, atol=1e-15)
+
+
 def test_a_level_alone():
     """A level that each integration shares, where no row or column has a width.
 
