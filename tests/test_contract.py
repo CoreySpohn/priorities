@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from conftest import BUILDERS, CHOLESKY, DIRECT_DRAWS, MEAN, WEIGHTS
 from hwoutils.testing import ulps
+from scipy import stats
 
 import priorities as pr
 from priorities.testing import (
@@ -112,6 +113,28 @@ class Wide(pr.Normal):
         return 1.035 * super().sample(key, sample_shape)
 
 
+class LoudPair(pr.MultivariateNormal):
+    """Two normal coordinates whose density is 1 percent too large."""
+
+    def log_prob(self, value):
+        return super().log_prob(value) + 0.01
+
+
+class Twins(pr.MultivariateNormal):
+    """Two independent coordinates that are drawn as one."""
+
+    def sample(self, key, sample_shape=()):
+        draws = super().sample(key, sample_shape)
+        return jnp.stack((draws[..., 0], draws[..., 0]), axis=-1)
+
+
+class Turned(pr.MultivariateNormal):
+    """Two coordinates whose quantiles run the other way."""
+
+    def icdf(self, q):
+        return -super().icdf(q)
+
+
 @pytest.mark.float64_only(reason="uses the float64 check_distribution reference bounds")
 @pytest.mark.parametrize(
     ("law", "match", "count"),
@@ -119,6 +142,9 @@ class Wide(pr.Normal):
         (Open, "off support", QUANTILE_DRAWS),
         (Loud, "d cdf", QUANTILE_DRAWS),
         (Wide, "KS distance", N_DRAWS),
+        (LoudPair, "d cdf", QUANTILE_DRAWS),
+        (Twins, "KS distance", QUANTILE_DRAWS),
+        (Turned, "unit round trip", QUANTILE_DRAWS),
     ],
 )
 def test_the_check_refuses_a_law_that_disagrees_with_itself(law, match, count):
@@ -126,8 +152,10 @@ def test_the_check_refuses_a_law_that_disagrees_with_itself(law, match, count):
 
     A width of 1.035 gives a distance of 0.008 to 0.010, and the limit is 0.006.
     """
+    pair = issubclass(law, pr.MultivariateNormal)
+    law = law(jnp.zeros(2), jnp.eye(2)) if pair else law(0.0, 1.0)
     with pytest.raises(AssertionError, match=match):
-        check_distribution(law(0.0, 1.0), jax.random.key(0), n_draws=count)
+        check_distribution(law, jax.random.key(0), n_draws=count)
 
 
 def test_no_draw_is_the_end_of_an_open_support():
@@ -145,6 +173,26 @@ def test_no_draw_is_the_end_of_an_open_support():
 
     unit, draw = least(jax.random.key(7))
     assert unit == 0 and draw > 0
+
+
+@pytest.mark.parametrize("base", [pr.Normal, pr.LogNormal])
+def test_a_quantile_between_the_ends_is_a_number(base, precision):
+    """Fails if a chance next to zero or one rounds to it, where the law has no end.
+
+    The cuts of a standard normal ``z`` are 3 widths out, and the chances the smallest
+    and the largest that a draw takes. The truth is the chance left beyond the quantile,
+    by the survival function of SciPy. The law promises half of the digits.
+    """
+    info = np.finfo(precision)
+    value = np.exp if base is pr.LogNormal else np.asarray
+    above = pr.TruncatedDistribution(base(0.0, 1.0), low=value(3.0))
+    below = pr.TruncatedDistribution(base(0.0, 1.0), high=value(-3.0))
+    for law, unit, side in ((above, 1 - info.epsneg, 1), (below, info.tiny, -1)):
+        found = float(law.icdf(precision.type(unit)))
+        z = np.log(found) if base is pr.LogNormal else found
+        assert np.isfinite(z)
+        left = stats.norm.sf(side * z) / stats.norm.sf(3.0)
+        assert left < info.eps**0.5
 
 
 def test_event_mixture_draws_follow_a_projection(dists):
@@ -318,6 +366,7 @@ def test_an_infinite_quantile_reaches_only_what_depends_on_it():
     np.testing.assert_array_equal(got, [0.0, -np.inf, 0.0])
 
 
+@pytest.mark.float64_only(reason="uses the float64 check_distribution reference bounds")
 def test_the_law_of_a_wide_interval_passes_the_checks():
     """Fails if a probe one beyond a bound of 1e17 rounds to the bound itself."""
     check_distribution(pr.Uniform(-1e17, 1e17), jax.random.key(0), n_draws=1000)
@@ -342,6 +391,11 @@ INVALID = {
     "multivariate_normal": (lambda m: m.scale_tril, -np.array(CHOLESKY)),
     # An entry just above the diagonal, as in a covariance or a transposed root.
     "multivariate_normal, full": (lambda m: m.scale_tril, np.eye(3) + np.eye(3, k=1)),
+    "multivariate_normal, endless": (lambda m: m.loc, [0.1, np.inf, 3.0]),
+    "multivariate_normal, endless root": (
+        lambda m: m.scale_tril,
+        [[1.0, 0.0, 0.0], [np.inf, 2.0, 0.0], [-0.3, 0.1, 0.7]],
+    ),
     "event_mixture": (lambda m: m.mixing_logits, [-np.inf, -np.inf]),
 }
 
