@@ -366,6 +366,7 @@ def test_an_infinite_quantile_reaches_only_what_depends_on_it():
     np.testing.assert_array_equal(got, [0.0, -np.inf, 0.0])
 
 
+@pytest.mark.float64_only(reason="uses the float64 check_distribution reference bounds")
 def test_the_law_of_a_wide_interval_passes_the_checks():
     """Fails if a probe one beyond a bound of 1e17 rounds to the bound itself."""
     check_distribution(pr.Uniform(-1e17, 1e17), jax.random.key(0), n_draws=1000)

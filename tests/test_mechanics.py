@@ -332,7 +332,7 @@ def test_integer_parameters_draw_floating_values():
     Fails if a draw takes the integer dtype of the parameters.
     """
     whole = pr.Uniform(0, 1)
-    assert whole.sample(jax.random.key(0)).dtype == jnp.float64
+    assert whole.sample(jax.random.key(0)).dtype == jnp.result_type(float)
 
 
 def test_no_dist_or_array_exists_at_import():

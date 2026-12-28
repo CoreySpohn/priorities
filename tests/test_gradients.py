@@ -159,7 +159,8 @@ def test_from_real_lands_in_the_support(name, dists, precision, x):
     """Any real coordinate maps into the support and back to itself.
 
     Fails if a transform leaves the support or the pair is not an inverse.
-    Tolerance: 1e-12 relative.
+    Tolerance: 1e-12 relative, or 1e-5 in single precision, where a
+    coordinate of 20 rounds by 1e-6 and a value near an end by that share of itself.
 
     Args:
         name: Distribution fixture name.
@@ -172,7 +173,8 @@ def test_from_real_lands_in_the_support(name, dists, precision, x):
     value, log_volume = pr.from_real(dist, jnp.asarray(x))
     assert bool((value >= low) & (value <= high)) and bool(jnp.isfinite(log_volume))
     again, _ = pr.from_real(dist, pr.to_real(dist, value))
-    np.testing.assert_allclose(again, value, rtol=1e-12, atol=0)
+    rtol = 1e-12 if precision == jnp.float64 else 1e-5
+    np.testing.assert_allclose(again, value, rtol=rtol, atol=0)
 
 
 @pytest.mark.parametrize("cuts", [(-jnp.inf, 1.0), (0.5, jnp.inf)])
