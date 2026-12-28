@@ -451,3 +451,10 @@ def test_a_tiny_settling_time():
             of([1e-6], duration_s), of(None, duration_s), strict=True
         ):
             assert_allclose(found, expected, rtol=2e-6)
+
+
+@pytest.mark.parametrize("settle", [0.1, 10000.0])
+def test_stationary_respects_both_timescales(settle):
+    """A one-column unit stir cannot change the stationary variance."""
+    p = Process(("x",), [1.0], [1.0], settle_s=[settle], stir=[[1.0]])
+    assert_allclose(covariance(p.stationary()), np.diag([1.0, settle]), atol=1e-10)

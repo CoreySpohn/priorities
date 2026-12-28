@@ -496,6 +496,9 @@ class Process(eqx.Module):
             # A memory that ends has lost what came before 750 of them, to the last
             # digit. Pieces that never forget get no noise, and are what they are.
             slowest = jnp.min(jnp.where(rate > 0, rate, jnp.inf), initial=1e300)
+            # Both the drive and the mode must have forgotten the start.
+            if self.settle_s is not None:
+                slowest = jnp.min(1 / self.settle_s, initial=slowest)
             still = self._noise() * ((rate[:, None] == 0) & (rate == 0))
             order = 1 if self.settle_s is None else 2
             past = self._gathered(750 / slowest) + jnp.tile(still, (order, order))
