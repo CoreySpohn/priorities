@@ -8,8 +8,7 @@ import jax.numpy as jnp
 from hwoutils.constants import log_sqrt_2pi
 from hwoutils.leaves import as_float_leaf
 from jax import Array
-from jax.custom_derivatives import SymbolicZero
-from jax.scipy.special import betainc, betaln, ndtr, ndtri
+from jax.scipy.special import betainc, betaincinv, betaln, ndtr, ndtri
 
 from priorities._distribution import (
     AbstractDistribution,
@@ -260,44 +259,6 @@ def _beta_log_kernel(a, b, value):
     return (a - 1) * log_low + (b - 1) * log_high - betaln(a, b)
 
 
-@jax.custom_jvp
-def _beta_quantile(a, b, unit):
-    """Solve ``betainc(a, b, x) = unit`` by bisection on ``log(x)``.
-
-    Bisecting the logarithm keeps relative accuracy in the lower tail, where
-    ``x`` spans many decades for a shape below one. The iteration count is
-    static: twice the bit width closes the bracket from ``log(tiny)`` to
-    adjacent floats anywhere in ``(0, 1)``.
-    """
-    finfo = jnp.finfo(unit.dtype)
-    a, b, unit = jnp.broadcast_arrays(a, b, unit)
-
-    def halve(_, bracket):
-        low, high = bracket
-        middle = 0.5 * (low + high)
-        below = betainc(a, b, jnp.exp(middle)) < unit
-        return jnp.where(below, middle, low), jnp.where(below, high, middle)
-
-    bracket = (jnp.full(unit.shape, jnp.log(finfo.tiny)), jnp.zeros_like(unit))
-    low, high = jax.lax.fori_loop(0, 2 * finfo.bits, halve, bracket)
-    return jnp.exp(0.5 * (low + high))
-
-
-def _beta_quantile_jvp(primals, tangents):
-    """Differentiate the quantile in ``unit`` only: ``dx/du = 1 / pdf(x)``."""
-    a, b, unit = primals
-    a_dot, b_dot, unit_dot = tangents
-    if not (isinstance(a_dot, SymbolicZero) and isinstance(b_dot, SymbolicZero)):
-        raise ValueError("the Beta quantile is not differentiable in its shapes")
-    root = _beta_quantile(a, b, unit)
-    if isinstance(unit_dot, SymbolicZero):
-        return root, jnp.zeros_like(root)
-    return root, unit_dot * jnp.exp(-_beta_log_kernel(a, b, root))
-
-
-_beta_quantile.defjvp(_beta_quantile_jvp, symbolic_zeros=True)
-
-
 class Beta(AbstractDistribution):
     """Beta distribution on ``(0, 1)``.
 
@@ -369,6 +330,6 @@ class Beta(AbstractDistribution):
 
     def icdf(self, q):
         self, q = at_one_precision(self, q)
-        return quantile(
-            self, _beta_quantile(self.concentration1, self.concentration0, q), q
-        )
+        out = betaincinv(self.concentration1, self.concentration0, q)
+        # Zero is outside of a law with an open end, so what underflows stays above it.
+        return quantile(self, jnp.maximum(out, jnp.finfo(q.dtype).tiny), q)
