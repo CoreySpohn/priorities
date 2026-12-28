@@ -92,6 +92,20 @@ def test_beta_quantile_matches_scipy_deep_in_the_tail():
         np.testing.assert_allclose(got, expected, 1e-12, 0)
 
 
+def test_beta_quantile_matches_scipy_for_steep_and_for_narrow_laws():
+    """The Beta quantile equals scipy's from one tail to the other.
+
+    Fails if the search ends early where the law is steep at an end (a shape of 0.2),
+    or starts too far off where it is narrow (shapes of 300 and 30). Tolerance: rtol
+    1e-11 with atol 0, floating-point; the worst that was measured is 6e-13.
+    """
+    tail = np.logspace(-15.0, -1.0, 15)
+    unit = np.concatenate([tail, [0.3, 0.5, 0.7], 1 - tail])
+    for a, b in ((0.2, 0.867), (3.03, 0.867), (1.0, 1.0), (300.0, 30.0)):
+        expected = scipy.special.betaincinv(a, b, unit)
+        np.testing.assert_allclose(pr.Beta(a, b).icdf(unit), expected, 1e-11, 0)
+
+
 def test_mixture_matches_scipy(dists):
     """A scalar mixture equals the weighted sum of scipy normal densities.
 
