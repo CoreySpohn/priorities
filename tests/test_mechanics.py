@@ -363,3 +363,12 @@ def test_no_dist_or_array_exists_at_import():
     for module in modules:
         for name, item in vars(module).items():
             assert not isinstance(item, jax.Array | pr.AbstractDistribution), name
+
+
+def test_log_uniform_large_finite_endpoints(precision):
+    """The median scales as the geometric mean even close to the largest float."""
+    top = jnp.finfo(precision).max
+    law = pr.LogUniform(0.6 * top, 0.9 * top)
+    median = np.sqrt(0.6 * 0.9)
+    np.testing.assert_allclose(law.icdf(0.5) / top, median, rtol=8 * eps(precision))
+    np.testing.assert_allclose(law.cdf(median * top), 0.5, rtol=8 * eps(precision))

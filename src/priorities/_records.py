@@ -85,7 +85,8 @@ class LogUniform(AbstractDistribution):
         """Return ``log(value / low)``, also where the ratio is too large a number."""
         # From its root less one, which keeps the digits of close bounds too.
         root = jnp.sqrt(self.low)
-        more = (value - self.low) / (root * (root + jnp.sqrt(value)))
+        # The product of these two divisors can overflow for nearby large ends.
+        more = (value - self.low) / (root + jnp.sqrt(value)) / root
         return 2 * jnp.log1p(more)
 
     def log_prob(self, value):
