@@ -2,8 +2,8 @@
 
 ``check_distribution`` ties ``sample``, ``cdf`` and ``icdf`` to ``log_prob``
 without restating any formula, so it applies unchanged to a new subclass of
-``AbstractDistribution``. The absolute scale of ``log_prob`` is not covered here: pin
-it against an independent reference.
+``AbstractDistribution``. The absolute scale of ``log_prob`` is covered only where the
+distribution has a ``cdf``: elsewhere pin it against an independent reference.
 
 ``check_law`` and ``check_scores`` test any law, a noise law included, through the
 derivatives of its log density: averaged over what the law draws, the scores are zero
@@ -42,11 +42,15 @@ def ks_distance(dist: AbstractDistribution, draws: Array) -> Array:
         draws: Values of shape ``(n,) + event``.
 
     Returns:
-        The largest distance between the empirical and the uniform
-        distribution functions of ``cdf(draws)``, over the coordinates.
+        The largest distance between the empirical and the uniform distribution
+        functions of ``cdf(draws)``, over the coordinates. The difference of two
+        independent uniforms is uniform too, on a circle, so that of each coordinate to
+        the next one counts as well. It shows coordinates that repeat each other.
     """
     count = draws.shape[0]
-    unit = jnp.sort(dist.cdf(draws).reshape(count, -1), axis=0)
+    unit = dist.cdf(draws).reshape(count, -1)
+    unit = jnp.concatenate((unit, jnp.diff(unit, axis=1) % 1.0), axis=1)
+    unit = jnp.sort(unit, axis=0)
     rank = jnp.arange(count)[:, None]
     return jnp.max(jnp.maximum((rank + 1) / count - unit, unit - rank / count))
 
@@ -121,9 +125,11 @@ def check_distribution(
       is ``exp(log_prob)`` at 33 quantiles of the draws;
     - with an inverse CDF, ``cdf(icdf(u))`` returns ``u`` to ``unit_rtol``
       relative to ``min(u, 1 - u)`` (see ``icdf_round_trip``);
+    - for an event with an inverse, the volume of the map ``cdf`` is ``exp(log_prob)``
+      at 33 draws, and ``icdf`` brings them back;
     - the draws follow ``cdf``: the Kolmogorov-Smirnov distance stays
       below ``2.69 / sqrt(n_draws)``, a false-rejection rate of 1e-6 per
-      coordinate.
+      coordinate and per pair of neighbors (see ``ks_distance``).
 
     The defaults are for float64. An event distribution without an inverse CDF gets the
     first check only.
@@ -158,6 +164,14 @@ def check_distribution(
         assert bool(jnp.allclose(slope, density, rtol=rtol, atol=0.0)), "d cdf"
     elif not dist.has_icdf:
         return None
+    else:
+        points = draws[:33]
+        volume = jnp.abs(jnp.linalg.det(jax.vmap(jax.jacfwd(dist.cdf))(points)))
+        density = jnp.exp(dist.log_prob(points))
+        assert bool(jnp.allclose(volume, density, rtol=rtol, atol=0.0)), "d cdf"
+        unit = dist.cdf(points)
+        again = dist.cdf(dist.icdf(unit))
+        assert bool(jnp.allclose(again, unit, rtol=rtol, atol=0.0)), "unit round trip"
     if dist.has_icdf and dist.event_dim == 0:
         worst = float(jnp.max(icdf_round_trip(dist)))
         assert worst < unit_rtol, f"unit round trip off by {worst}"

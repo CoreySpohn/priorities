@@ -37,6 +37,8 @@ _solve_lower = jnp.vectorize(
 
 def _mixture_index(key, logits, shape):
     """Draw a component with JAX's categorical Gumbel modes."""
+    # What all weights share says nothing, and large it rounds the noise away.
+    logits = jax.nn.log_softmax(logits, -1)
     dtype = logits.dtype
     if dtype != jnp.float32:
         return jax.random.categorical(key, logits, shape=shape)
@@ -102,9 +104,17 @@ class TruncatedDistribution(AbstractDistribution):
 
     def _mass(self):
         """Base probability below the lower cut, and between the cuts."""
-        below = 0.0 if self.low is None else self.base_dist.cdf(self.low)
-        above = 1.0 if self.high is None else self.base_dist.cdf(self.high)
-        return below, above - below
+
+        def chance(cut, end, there):
+            if cut is None:
+                return there
+            # Known at an open end, where a slope would be zero times infinity.
+            is_open = cut == end
+            closed = self.base_dist.cdf(jnp.where(is_open, 1.0, cut))
+            return jnp.where(is_open, there, closed)
+
+        below = chance(self.low, -jnp.inf, 0.0)
+        return below, chance(self.high, jnp.inf, 1.0) - below
 
     def support(self):
         """Return the intersection of the base support and the cuts.
@@ -161,11 +171,15 @@ class TruncatedDistribution(AbstractDistribution):
             q: Unit probabilities at which to evaluate the quantile.
 
         Returns:
-            Quantiles on the truncated support, with exact support endpoints.
+            Quantiles on the truncated support, with exact support endpoints. Between
+            them the quantile towards an open side is a number and not infinite.
         """
         self, q = at_one_precision(self, q)
         below, mass = self._mass()
-        base_unit = jnp.minimum(jnp.maximum(below + q * mass, 0.0), 1.0)
+        info = jnp.finfo(q.dtype)
+        # A chance between zero and one may round to either, where the base has no end.
+        base_unit = jnp.maximum(below + q * mass, info.tiny)
+        base_unit = jnp.minimum(base_unit, 1 - info.epsneg)
         return quantile(self, self.base_dist.icdf(base_unit), q)
 
 
@@ -208,6 +222,8 @@ class MultivariateNormal(AbstractDistribution):
         """
         triangular = jnp.all(jnp.triu(self.scale_tril, 1) == 0, (-2, -1))
         valid = triangular & jnp.all(self._diagonal() > 0, -1)
+        valid = valid & jnp.all(jnp.isfinite(self.scale_tril), (-2, -1))
+        valid = valid & jnp.all(jnp.isfinite(self.loc), -1)
         dtype = own_dtype(self)
         high = jnp.where(valid[..., None], dtype.type(jnp.inf), dtype.type(jnp.nan))
         high = jnp.broadcast_to(high, jnp.broadcast_shapes(self.loc.shape, high.shape))
@@ -223,12 +239,15 @@ class MultivariateNormal(AbstractDistribution):
     def _mask(self, out, arg):
         return _mask_fill(self._status(out, arg)[..., None] == 0, out, jnp.nan)
 
-    def _whiten(self, value):
+    def _check_event(self, value):
         if value.shape[-1:] != self.loc.shape[-1:]:
             raise ValueError(
                 f"expected points with {self.loc.shape[-1]} coordinates on the last "
                 f"axis, got shape {value.shape}"
             )
+
+    def _whiten(self, value):
+        self._check_event(value)
         return _solve_lower(self.scale_tril, value - self.loc)
 
     def _coloured(self, u: Array) -> Array:
@@ -270,6 +289,7 @@ class MultivariateNormal(AbstractDistribution):
             Coloured normal quantiles, with NaN for invalid coordinates.
         """
         self, q = at_one_precision(self, q)
+        self._check_event(q)
         inside = _mask_fill((q >= 0) & (q <= 1), q, jnp.nan)
         z = ndtri(inside)[..., None, :]
         # An infinite quantile does not reach a coordinate with a coefficient of zero.
