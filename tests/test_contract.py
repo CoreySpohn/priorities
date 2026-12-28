@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from conftest import BUILDERS, CHOLESKY, DIRECT_DRAWS, MEAN, WEIGHTS
 from hwoutils.testing import ulps
+from scipy import stats
 
 import priorities as pr
 from priorities.testing import (
@@ -145,6 +146,26 @@ def test_no_draw_is_the_end_of_an_open_support():
 
     unit, draw = least(jax.random.key(7))
     assert unit == 0 and draw > 0
+
+
+@pytest.mark.parametrize("base", [pr.Normal, pr.LogNormal])
+def test_a_quantile_between_the_ends_is_a_number(base, precision):
+    """Fails if a chance next to zero or one rounds to it, where the law has no end.
+
+    The cuts of a standard normal ``z`` are 3 widths out, and the chances the smallest
+    and the largest that a draw takes. The truth is the chance left beyond the quantile,
+    by the survival function of SciPy. The law promises half of the digits.
+    """
+    info = np.finfo(precision)
+    value = np.exp if base is pr.LogNormal else np.asarray
+    above = pr.TruncatedDistribution(base(0.0, 1.0), low=value(3.0))
+    below = pr.TruncatedDistribution(base(0.0, 1.0), high=value(-3.0))
+    for law, unit, side in ((above, 1 - info.epsneg, 1), (below, info.tiny, -1)):
+        found = float(law.icdf(precision.type(unit)))
+        z = np.log(found) if base is pr.LogNormal else found
+        assert np.isfinite(z)
+        left = stats.norm.sf(side * z) / stats.norm.sf(3.0)
+        assert left < info.eps**0.5
 
 
 def test_event_mixture_draws_follow_a_projection(dists):

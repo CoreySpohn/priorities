@@ -163,11 +163,15 @@ class TruncatedDistribution(AbstractDistribution):
             q: Unit probabilities at which to evaluate the quantile.
 
         Returns:
-            Quantiles on the truncated support, with exact support endpoints.
+            Quantiles on the truncated support, with exact support endpoints. Between
+            them the quantile towards an open side is a number and not infinite.
         """
         self, q = at_one_precision(self, q)
         below, mass = self._mass()
-        base_unit = jnp.minimum(jnp.maximum(below + q * mass, 0.0), 1.0)
+        info = jnp.finfo(q.dtype)
+        # A chance between zero and one may round to either, where the base has no end.
+        base_unit = jnp.maximum(below + q * mass, info.tiny)
+        base_unit = jnp.minimum(base_unit, 1 - info.epsneg)
         return quantile(self, self.base_dist.icdf(base_unit), q)
 
 
