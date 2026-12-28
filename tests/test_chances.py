@@ -211,6 +211,25 @@ def test_heaps_of_whole_counts():
         assert np.isnan(law.log_chance_above(values[1:])).any()
 
 
+@pytest.mark.parametrize(
+    ("value", "mean_e", "read_e", "nodes"),
+    [(0.248165, 0.0057878, 0.0720113, 64), (0.5248, 0.0698, 0.0611, 1024)],
+)
+def test_a_density_between_two_counts(value, mean_e, read_e, nodes):
+    """Fails if nodes that miss one of two counts, or lose it in rounding, answer.
+
+    The density of 0 or 1 electron with read noise, between the two. Both halves of 64
+    nodes take the wrong one of them for a part of it, 0.8 percent, and agree. In the
+    second case what is left is 1e-13 of what cancels. An answer is good to 1e-4.
+    """
+    counts = np.arange(20)
+    each = stats.poisson.logpmf(counts, mean_e) + stats.norm.logpdf(
+        value, counts, read_e
+    )
+    said = pr.WeightedCounts([1.0], [mean_e], [read_e]).log_prob(value, nodes)
+    assert np.isnan(said) or abs(said - special.logsumexp(each)) < 1e-4
+
+
 def test_few_kinds_of_counts_stand_for_many():
     """Fails if the condensed law loses a part of its variance, skew, mean or slopes.
 

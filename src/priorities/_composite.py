@@ -391,10 +391,17 @@ class Mixture(AbstractDistribution):
         self, _ = at_one_precision(self)
         key_index, key_draw = jax.random.split(key)
         parts, valid = self.component_distribution, is_valid(self)
-        # Weights with more batch axes than the components need events of their own.
-        more = valid.shape[: valid.ndim + 1 - is_valid(parts).ndim]
-        draws = parts.sample(key_draw, (*sample_shape, *more))
-        lead = draws.shape[: draws.ndim - 1 - self.event_dim]
+        # An axis that only the weights have needs events of its own along it, drawn as
+        # a sample axis. Every other sample axis of the batch is one, and gives way.
+        batch, lead = is_valid(parts).shape[:-1], (*sample_shape, *valid.shape)
+        batch = (1,) * (valid.ndim - len(batch)) + batch
+        own = [n if n != m else 1 for n, m in zip(valid.shape, batch, strict=True)]
+        draws = parts.sample(key_draw, (*sample_shape, *own))
+        event = draws.shape[-1 - self.event_dim :]
+        draws = draws.reshape(*sample_shape, *own, *batch, *event)
+        for axis, n in enumerate(own, len(sample_shape)):
+            draws = draws if n != 1 else draws.swapaxes(axis, axis + valid.ndim)
+        draws = draws.reshape(*lead, *event)
         index = _mixture_index(key_index, self.mixing_logits, lead)
         index = self._over_event(index[..., None])
         out = jnp.take_along_axis(draws, index, -1 - self.event_dim)
