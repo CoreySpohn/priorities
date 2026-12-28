@@ -104,9 +104,17 @@ class TruncatedDistribution(AbstractDistribution):
 
     def _mass(self):
         """Base probability below the lower cut, and between the cuts."""
-        below = 0.0 if self.low is None else self.base_dist.cdf(self.low)
-        above = 1.0 if self.high is None else self.base_dist.cdf(self.high)
-        return below, above - below
+
+        def chance(cut, end, there):
+            if cut is None:
+                return there
+            # Known at an open end, where a slope would be zero times infinity.
+            is_open = cut == end
+            closed = self.base_dist.cdf(jnp.where(is_open, 1.0, cut))
+            return jnp.where(is_open, there, closed)
+
+        below = chance(self.low, -jnp.inf, 0.0)
+        return below, chance(self.high, jnp.inf, 1.0) - below
 
     def support(self):
         """Return the intersection of the base support and the cuts.

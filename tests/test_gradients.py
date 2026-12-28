@@ -175,6 +175,27 @@ def test_from_real_lands_in_the_support(name, dists, precision, x):
     np.testing.assert_allclose(again, value, rtol=1e-12, atol=0)
 
 
+@pytest.mark.parametrize("cuts", [(-jnp.inf, 1.0), (0.5, jnp.inf)])
+def test_an_infinite_cut_has_the_slopes_of_no_cut(cuts):
+    """Fails if the slope in a width of the base law is zero times infinity.
+
+    A cut at infinity cuts nothing, so slope and curvature are those of a side that is
+    left out. Both sides run the same operations, so they agree to a few roundings.
+    """
+
+    def slopes(low, high):
+        def log_prob(scale):
+            base = pr.Rayleigh(scale) if low == 0.5 else pr.Normal(0.5, scale)
+            return pr.TruncatedDistribution(base, low, high).log_prob(0.7)
+
+        return jnp.stack([jax.grad(log_prob)(1.25), jax.hessian(log_prob)(1.25)])
+
+    left_out = [None if abs(cut) == jnp.inf else cut for cut in cuts]
+    one = slopes(*left_out)
+    assert jnp.all(one != 0)
+    np.testing.assert_array_max_ulp(slopes(*cuts), one, maxulp=8)
+
+
 def test_infinite_cuts_preserve_the_open_ends(dists, precision):
     """Fails if an explicit infinity makes a finite coordinate map to NaN.
 
