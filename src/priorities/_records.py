@@ -82,8 +82,12 @@ class LogUniform(AbstractDistribution):
         valid = (self.low > 0) & (self.low < self.high) & jnp.isfinite(self.high)
         return bounded(self, valid, self.low, self.high)
 
-    def _log_ratio(self):
-        return jnp.log(self.high / self.low)
+    def _log_ratio(self, value):
+        """Return ``log(value / low)``, also where the ratio is too large a number."""
+        # From its root less one, which keeps the digits of close bounds too.
+        root = jnp.sqrt(self.low)
+        more = (value - self.low) / (root * (root + jnp.sqrt(value)))
+        return 2 * jnp.log1p(more)
 
     def log_prob(self, value):
         """Return the log density, using a safe log argument off support.
@@ -97,7 +101,7 @@ class LogUniform(AbstractDistribution):
         self, value = at_one_precision(self, value)
         inside = (value >= self.low) & (value <= self.high)
         safe = _mask_fill(inside, value, 1.0)
-        out = -jnp.log(safe) - jnp.log(self._log_ratio())
+        out = -jnp.log(safe) - jnp.log(self._log_ratio(self.high))
         return finish(self, out, value, inside, -jnp.inf)
 
     sample = sample_by_quantile
@@ -105,11 +109,13 @@ class LogUniform(AbstractDistribution):
     def cdf(self, value):
         self, value = at_one_precision(self, value)
         clipped = jnp.clip(value, self.low, self.high)
-        return finish(self, jnp.log(clipped / self.low) / self._log_ratio(), value)
+        out = self._log_ratio(clipped) / self._log_ratio(self.high)
+        return finish(self, out, value)
 
     def icdf(self, q):
         self, q = at_one_precision(self, q)
-        return quantile(self, self.low * jnp.exp(q * self._log_ratio()), q)
+        half = jnp.exp(q / 2 * self._log_ratio(self.high))
+        return quantile(self, self.low * half * half, q)
 
 
 class Normal(AbstractDistribution):

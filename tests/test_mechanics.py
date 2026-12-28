@@ -207,6 +207,20 @@ def test_safe_logs_use_the_precision_of_the_input(precision, compiled):
         np.testing.assert_array_equal(actual, ask(np.float32(16_777_214)))
 
 
+def test_log_uniform_over_more_decades_than_a_ratio_holds(precision):
+    """Fails if the law is lost where ``high / low`` is larger than any number.
+
+    The bounds are inverse, so half of the probability lies below one, and a quarter
+    below the root of the lower bound.
+    """
+    most = jnp.finfo(precision).max ** 0.75
+    law, q = pr.LogUniform(1 / most, most), jnp.array([0.25, 0.5, 0.75], precision)
+    places = most ** (2 * q - 1)
+    np.testing.assert_allclose(law.log_prob(1.0), -jnp.log(2 * jnp.log(most)), 1e-6)
+    np.testing.assert_allclose(law.cdf(places), q, rtol=1e-6)
+    np.testing.assert_allclose(law.icdf(q), places, rtol=1e-5)
+
+
 def test_a_law_holds_strong_numbers_and_widens_nothing(dist, precision):
     """Fails if a parameter is weak, or widens the value that a law is asked about.
 
