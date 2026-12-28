@@ -113,6 +113,28 @@ class Wide(pr.Normal):
         return 1.035 * super().sample(key, sample_shape)
 
 
+class LoudPair(pr.MultivariateNormal):
+    """Two normal coordinates whose density is 1 percent too large."""
+
+    def log_prob(self, value):
+        return super().log_prob(value) + 0.01
+
+
+class Twins(pr.MultivariateNormal):
+    """Two independent coordinates that are drawn as one."""
+
+    def sample(self, key, sample_shape=()):
+        draws = super().sample(key, sample_shape)
+        return jnp.stack((draws[..., 0], draws[..., 0]), axis=-1)
+
+
+class Turned(pr.MultivariateNormal):
+    """Two coordinates whose quantiles run the other way."""
+
+    def icdf(self, q):
+        return -super().icdf(q)
+
+
 @pytest.mark.float64_only(reason="uses the float64 check_distribution reference bounds")
 @pytest.mark.parametrize(
     ("law", "match", "count"),
@@ -120,6 +142,9 @@ class Wide(pr.Normal):
         (Open, "off support", QUANTILE_DRAWS),
         (Loud, "d cdf", QUANTILE_DRAWS),
         (Wide, "KS distance", N_DRAWS),
+        (LoudPair, "d cdf", QUANTILE_DRAWS),
+        (Twins, "KS distance", QUANTILE_DRAWS),
+        (Turned, "unit round trip", QUANTILE_DRAWS),
     ],
 )
 def test_the_check_refuses_a_law_that_disagrees_with_itself(law, match, count):
@@ -127,8 +152,10 @@ def test_the_check_refuses_a_law_that_disagrees_with_itself(law, match, count):
 
     A width of 1.035 gives a distance of 0.008 to 0.010, and the limit is 0.006.
     """
+    pair = issubclass(law, pr.MultivariateNormal)
+    law = law(jnp.zeros(2), jnp.eye(2)) if pair else law(0.0, 1.0)
     with pytest.raises(AssertionError, match=match):
-        check_distribution(law(0.0, 1.0), jax.random.key(0), n_draws=count)
+        check_distribution(law, jax.random.key(0), n_draws=count)
 
 
 def test_no_draw_is_the_end_of_an_open_support():
