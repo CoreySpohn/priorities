@@ -36,7 +36,8 @@ _APART = 1e-3  # tol: algorithm, between two halves of the nodes; the error is l
 _LEAN = 0.1  # tol: algorithm, least bend of a path that has to go around a pole
 _THIN = 4.0  # tol: algorithm, log of how much the nodes of a straight path thin out
 _RETURNS = 40  # tol: algorithm, places at which counts are looked for once more
-_LOST = 1e-4  # tol: algorithm, share of the integral that may be left out there
+_LOST = 1e-4  # tol: algorithm, share of the integral that may be missed there
+_TILTS = 32  # tol: algorithm, tries at the least bound on a tail
 _ALMOST_NORMAL = 0.05  # tol: algorithm, square over linear part of a mode
 
 
@@ -179,11 +180,17 @@ class AbstractSum(AbstractLaw):
         # The path is a choice and no part of the answer. It is held still, so a slope
         # is the same integral over the slope of the integrand.
         top = exponent(path.s[0]).real
-        values = (jnp.exp(exponent(path.s) - top) * path.ds).real
+        heights = jnp.exp(exponent(path.s) - top)
+        values = (heights * path.ds).real
         even, odd = jnp.sum(values[::2], axis=0), jnp.sum(values[1::2], axis=0)
         # Either half of the nodes is a rule by itself, of twice the step.
         total = even + odd
-        resolved = path.whole & (jnp.abs(even - odd) <= _APART * total)
+        # Counts come back again and again, and two rules can miss the same of them.
+        height = jnp.maximum(lax.cummax(jnp.abs(heights), reverse=True), path.back)
+        lost = jnp.sum(height * path.unseen, axis=0) + path.rest
+        rounding = jnp.finfo(total.dtype).eps * jnp.sum(jnp.abs(values), axis=0)
+        resolved = lost + rounding <= _LOST * total
+        resolved = resolved & (jnp.abs(even - odd) <= _APART * total)
         log_total = top + jnp.log(jnp.where(resolved, total, 1.0) / jnp.pi)
         log_total = log_total - jnp.log(width) * density
         known = resolved & ~jnp.isnan(value)
@@ -193,12 +200,16 @@ class AbstractSum(AbstractLaw):
 class _Path(NamedTuple):
     """Nodes on the upper half of a path, first axis, and the steps between them.
 
-    ``whole`` says whether they are close enough where the integrand comes back.
+    What nodes miss of counts is at most ``unseen`` over the size of the integrand
+    there or farther out. ``back`` is the size of what comes back from there on, and
+    ``rest`` that of what comes back beyond the end, over the integrand at the start.
     """
 
     s: Array
     ds: Array
-    whole: Array
+    unseen: Array
+    back: Array
+    rest: Array
 
     @classmethod
     def lay(cls, law, x, side, width, road, nodes, density) -> Self:
@@ -232,10 +243,12 @@ class _Path(NamedTuple):
             full = 1 + stiff * y**2
             return cross + 1j * y + bend * y**2 / full, 1 - 2j * bend * y / full**2
 
-        def fall(y):
-            s, _ = at(y)
+        def exponent(s):
             log_pole = 0.0 if density else jnp.log(side * s)
             return (law._cumulants(s / width) - s * x - log_pole).real
+
+        def fall(y):
+            return exponent(at(y)[0])
 
         # It ends after the last place at which the integrand is not yet nothing.
         ones = (1,) * x.ndim
@@ -247,10 +260,12 @@ class _Path(NamedTuple):
         # Whole counts bring all of it back after each turn, in a peak as wide as the
         # first one, which the places above can step over.
         round_ = jnp.arange(1, _RETURNS + 1, dtype=x.dtype).reshape(-1, *ones)
-        returns = round_ * jnp.where(jnp.isfinite(road.again), road.again * width, 0.0)
+        counts = jnp.isfinite(road.again)
+        returns = round_ * jnp.where(counts, road.again * width, 0.0)
         share = jnp.where(returns > 0, jnp.exp(fall(returns) - top), 0.0)
-        back = share > _LOST
-        far = jnp.maximum(far, 1.2 * jnp.max(jnp.where(back, returns, 0.0), axis=0))
+        after = share * returns[0]
+        back = jnp.where(after > 0.1 * _LOST * size, returns, 0.0)
+        far = jnp.maximum(far, 1.2 * jnp.max(back, axis=0))
         # The nodes lie closest at the saddle point. Around a pole the integrand fades
         # as a power, and they thin out all the way. That of counts can come back.
         last = jnp.arcsinh(far / size)
@@ -260,11 +275,28 @@ class _Path(NamedTuple):
         u = step * jnp.arange(nodes + 1, dtype=x.dtype).reshape(-1, *ones)
         s, turn = at(unit * jnp.sinh(u))
         ds = turn * unit * jnp.cosh(u) * step
-        # What nodes so far apart lose of a normal peak of that size.
-        apart = step * jnp.hypot(unit, returns)
-        lost = 2 * share * jnp.exp(-2 * (jnp.pi * size / apart) ** 2)
-        whole = jnp.max(jnp.where(back, lost, 0.0), axis=0) < _LOST
-        return cls(s, ds.at[0].multiply(0.5), whole)
+        # The integrand is a mean of exp(i y (X - x)) over the law with its tilt, and
+        # nodes that lie apart by d take an X farther than 2 pi / d from x for x. The
+        # mean of exp(t (X - x)) bounds how much there is, for the best t (Chernoff).
+        away = 2 * jnp.pi / (step * unit * jnp.cosh(u))
+
+        def nearer(k, least):
+            t = size * 1e4 ** (k / (_TILTS - 1)) / 30
+            both = jnp.stack((exponent(cross + t), exponent(cross - t))) - top
+            both = jnp.max(jnp.where(jnp.isnan(both), jnp.inf, both), axis=0)
+            return jnp.minimum(least, both - t * away)
+
+        rare = jnp.exp(lax.fori_loop(0, _TILTS, nearer, jnp.zeros_like(away)))
+        turned = jnp.floor(unit * jnp.sinh(u) / jnp.where(counts, returns[0], jnp.inf))
+        turned = jnp.minimum(turned, _RETURNS).astype(int)
+        left = lax.cummax(jnp.concatenate((share[:1], share)), reverse=True)
+        return cls(
+            s,
+            ds.at[0].multiply(0.5),
+            unseen=jnp.where(counts, 2 * rare * jnp.abs(ds), 0.0),
+            back=jnp.take_along_axis(left, turned, axis=0),
+            rest=jnp.sum(jnp.where(returns > far, after, 0.0), axis=0),
+        )
 
 
 def _crossing(slope, x, side, end, pole):
