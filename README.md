@@ -614,7 +614,9 @@ class Falling(pr.AbstractDistribution):
         inside = (x >= 0) & (x <= 1)
         # The logarithm sees a legal number outside too, or its slope there is NaN.
         log_density = jnp.log(2 / self.high) + jnp.log1p(-jnp.where(inside, x, 0.0))
-        return jnp.where(jnp.isnan(x), jnp.nan, jnp.where(inside, log_density, -jnp.inf))
+        return jnp.where(
+            jnp.isnan(x), jnp.nan, jnp.where(inside, log_density, -jnp.inf)
+        )
 
     def sample(self, key, sample_shape=()):
         return self.icdf(jax.random.uniform(key, (*sample_shape, *self.high.shape)))
@@ -663,7 +665,8 @@ which is the `kernel` of `GridNoise`. Whole rows and columns share an offset in 
 read, which `ReadOffsets` holds together with one that alternates from column to column
 and, with `level`, one that the whole frame shares. With `part`, short stretches of a
 row have offsets of their own too, because slow noise of the amplifier changes along it.
-Leaving out either makes errors look too small.
+With `part`, give `part_columns` as the number of columns that share one offset on this
+detector. The last stretch can be shorter.
 
 ```python
 import jax

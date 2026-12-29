@@ -78,7 +78,8 @@ class ReadOffsets(eqx.Module):
             share, shape ``(E,)``. None for no such offset, which costs less.
         part: Standard deviation of the offset of a part of a row, shape ``(E,)``. None
             for no such offset, which costs much less.
-        part_columns: Pixels in a part. The last one of a row may be shorter.
+        part_columns: Pixels per part, required with ``part``. The last part of
+            a row may be shorter.
     """
 
     row: Array = eqx.field(converter=as_float_leaf)
@@ -87,11 +88,13 @@ class ReadOffsets(eqx.Module):
     weights: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
     level: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
     part: Array | None = eqx.field(default=None, converter=optional(as_float_leaf))
-    part_columns: int = eqx.field(default=16, static=True)
+    part_columns: int | None = eqx.field(default=None, static=True)
 
     def __check_init__(self):
-        if self.part_columns < 1:
-            raise ValueError(f"a part needs a pixel, got {self.part_columns}")
+        if self.part is not None and self.part_columns is None:
+            raise ValueError("give part_columns with part")
+        if self.part_columns is not None and self.part_columns < 1:
+            raise ValueError("part_columns must be positive")
 
     def count(self, frame: tuple[int, int]) -> int:
         """Return the number of offsets of one integration of a frame ``(ny, nx)``."""

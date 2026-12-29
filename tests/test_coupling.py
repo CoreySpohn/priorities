@@ -495,6 +495,8 @@ def test_the_law_draws_what_it_scores():
 def test_shapes_are_checked():
     """Fails if a kernel without a center, or an array that would broadcast, passes."""
     case = make((2, 5, 6), margin=0)
+    with pytest.raises(ValueError, match="part_columns"):
+        ReadOffsets(case["row"], case["column"], case["alternating"], part=case["part"])
     with pytest.raises(ValueError, match="odd by odd"):
         GridNoise(case["before"], case["after"], np.ones((2, 3)))
     faults = {
