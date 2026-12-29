@@ -142,9 +142,12 @@ class Process(eqx.Module):
     of it late, or modes that share a part. ``mix`` has a row for each mode and a column
     for each piece, and ``tau_s`` and ``settle_s`` have one entry for each piece::
 
+        from hwoutils.precision import enable_x64
+
+        enable_x64()
         Process(("focus",), [0.5], tau_s=[600.0, 36000.0], mix=[[1.0, 2.0]])
 
-    is a mode with twice as much of the slow piece as of the fast one. Only the ratios
+    This mode has twice as much of the slow piece as of the fast one. Only the ratios
     in a row count, because ``sigma`` says how large the mode is. The pieces come into
     ``states`` after the modes, as ``"piece:0"`` and so on, and a kick has to say which
     piece it moves. :meth:`from_knee` finds the pieces of a spectrum with a knee.
