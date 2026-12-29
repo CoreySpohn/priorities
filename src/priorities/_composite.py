@@ -120,7 +120,8 @@ class TruncatedDistribution(AbstractDistribution):
         """Return the intersection of the base support and the cuts.
 
         Returns:
-            Lower and upper endpoints, or NaN if the interval has no mass.
+            Lower and upper endpoints, or NaN if the mass between the cuts is
+            at most ``sqrt(eps)`` times the mass below the lower cut.
         """
         self, _ = at_one_precision(self)
         low, high = self.base_dist.support()

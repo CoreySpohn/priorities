@@ -531,7 +531,7 @@ class WeightedCounts(AbstractSum):
         return self.offset + jnp.sum(self.weights * counts, axis=-1)
 
     def condensed(self, groups: int) -> Self:
-        """Return nearly the same law with few parts.
+        """Reduce the number of parts while matching low-order cumulants.
 
         Some kinds of counts stand for all of them. They are the places and weights of
         the rule of Gauss for the variance over the weights (Golub and Welsch 1969), so

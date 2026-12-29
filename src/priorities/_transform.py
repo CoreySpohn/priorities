@@ -44,8 +44,9 @@ def from_real(dist: AbstractDistribution, x: Array) -> tuple[Array, Array]:
 
     This inverts ``to_real``: identity, ``low + exp(x)``, ``high - exp(x)`` or
     ``low + (high - low) * sigmoid(x)``. A value next to a bound can round to it, for
-    bounds of 0 and 1 from ``x`` of 17 on in float32. A law that leaves its bounds out,
-    such as ``Beta``, then has a log density of ``-inf``.
+    bounds of 0 and 1 from ``x`` of 17 on in float32. At an excluded endpoint
+    the log density is ``-inf``. For ``Beta`` the corresponding shape must equal
+    one for that endpoint to be included.
 
     Args:
         dist: The distribution whose support is the target.

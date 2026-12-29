@@ -273,8 +273,8 @@ class Beta(AbstractDistribution):
     the density there is finite and positive. The density is differentiable in
     the shapes. The distribution function and the quantile are not: JAX has no
     derivative of ``betainc`` in its shapes, so differentiating ``cdf`` or
-    ``icdf`` in ``a`` or ``b`` raises ``ValueError``. The quantile is
-    differentiable in its argument.
+    ``icdf`` in ``concentration1`` or ``concentration0`` raises ``ValueError``.
+    The quantile is differentiable in its argument.
 
     Attributes:
         concentration1: First shape, positive.

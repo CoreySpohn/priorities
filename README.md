@@ -7,9 +7,9 @@
 </p>
 
 Probability distributions as [Equinox](https://docs.kidger.site/equinox/) records for
-JAX: a density, its draws and its map to the unit cube, held as array
-parameters that jit, vmap and differentiate like any other pytree. The
-runtime dependencies are `jax`, `equinox` and `hwoutils`.
+JAX. Their array parameters work with jit, vmap and differentiation. The package
+also holds Gaussian beliefs and likelihoods, drifting processes, tail probabilities
+of sums and laws of detector exposures. It depends on `jax`, `equinox` and `hwoutils`.
 
 ## Example
 
@@ -21,7 +21,8 @@ jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import priorities as pr
 
-# An eccentricity prior: a Beta distribution cut at 0.95.
+# Use the Beta shapes from `kipping_eccentricity` in "Adding a distribution".
+# The upper cut of 0.95 is a choice for this example.
 prior = pr.TruncatedDistribution(pr.Beta(0.867, 3.03), high=0.95)
 
 draws = prior.sample(jax.random.key(0), (1000,))
@@ -58,15 +59,22 @@ assert jnp.isfinite(score.concentration1)
 | `Normal(loc, scale)` | the real line | yes |
 | `LogNormal(loc, scale)` | `(0, inf)` | yes |
 | `Rayleigh(scale)` | `(0, inf)` | yes |
-| `Beta(concentration1, concentration0)` | `(0, 1)` | yes |
-| `TruncatedDistribution(base_dist, low, high)` | the cut of a scalar distribution | yes |
+| `Beta(concentration1, concentration0)` | `(0, 1)`, plus 0 if `concentration1 == 1` and 1 if `concentration0 == 1` | yes |
+| `TruncatedDistribution(base_dist, low, high)` | cut of a scalar distribution with an `icdf` | yes |
 | `MultivariateNormal(loc, scale_tril)` | vectors | yes |
-| `Mixture(mixing_logits, component_distribution)` | union of the components | no |
+| `Mixture(mixing_logits, component_distribution)` | union of the supports of components with positive weight | no |
 
-Every record implements five methods: `support`, `log_prob`, `sample`,
-`cdf` and `icdf`. Three free functions work on any distribution:
-`to_real`, `from_real` and `real_log_prob`, the default change of variable to
-an unconstrained coordinate, chosen from the static `bounds` of the distribution.
+Each record provides `support`, `log_prob` and `sample`. Where available, `cdf`
+maps values to the unit cube and `icdf` maps them back.
+For a mixture, `support()` gives the lowest and highest component bounds along
+each axis. The density can vanish between them. A mixture cannot be truncated.
+
+The static attribute `bounds` names the bounded sides before tracing. For a value
+`x`, `to_real` gives `x` for `"real"`, `log(x - low)` for `"lower"`,
+`log(high - x)` for `"upper"` and `log((x - low) / (high - x))` for `"interval"`.
+An infinite cut leaves that side open. `from_real` returns the value and the log
+of the absolute Jacobian determinant. `real_log_prob` adds this term to the log
+density to give the log density in the unconstrained coordinate.
 
 Names follow NumPyro: `sample(key, sample_shape)`, `log_prob`, `cdf`, `icdf(q)`,
 `Beta(concentration1, concentration0)`, `MultivariateNormal(loc, scale_tril)`,
@@ -83,12 +91,23 @@ Every distribution above is an `AbstractLaw`: something with `sample(key)` and
 `log_prob(value)`. A noise model of a detector or a belief about a state is a
 law too, without a support or a map to the unit cube.
 
-`Gaussian` is a belief about named coordinates, held as a mean and a root of the
-covariance. A row of zeros in the root is a known value. `Factor` is what data say
-about named coordinates: a log likelihood that is quadratic about a stored point,
-with its constant. It may leave directions flat.
+`Gaussian` is a belief about `n` named coordinates. Its `root` has shape `(n, r)`
+and its covariance is `root @ root.T`. A zero row means a known value.
+`Gaussian.from_covariance(names, mean, covariance)` takes the covariance directly.
+
+`Factor(names, point, rows, rhs, constant)` gives the log likelihood at `u` as
+`constant - ||rows @ (u - point) - rhs||**2 / 2`. The rows are derivatives of
+the prediction in units of noise per unit of each coordinate. The right side
+`rhs` is the observed minus predicted value at `point` in the same noise units.
+The first visit below measures flux plus gain as 1.2 with a standard deviation of 0.2.
+`factor.gaussian()` assumes a uniform prior. It gives NaN for coordinates the
+data leave open.
 
 ```python
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
 import jax.numpy as jnp
 import priorities as pr
 
@@ -121,10 +140,14 @@ constant is infinite.
 Both can be carried through `jax.lax.scan`, whose carry must keep its shape. Start a
 belief from a square root, of zeros for a known state, and end each step with
 `select`. Start a factor from rows of zeros, one more than it has names, and end each
-step with `marginalize`. Use the same names in the same order every time.
+step with `marginalize`. The extra row keeps the residual that no choice of the
+retained coordinates can fit. Use the same names in the same order every time.
 
 ```python
 import jax
+
+jax.config.update("jax_enable_x64", True)
+
 import jax.numpy as jnp
 import priorities as pr
 
@@ -156,10 +179,20 @@ These types hold one belief or one likelihood, without a batch: map them with
 
 ## Values that drift
 
-A `Process` is a set of modes that wander by themselves and forget, such as the
-wavefront of a telescope. State it once, and ask it for draws, for the covariance of
-values and of means over windows of time, or to carry a belief from one exposure to the
-next. All answers are exact, at any step and for windows of any length.
+`Process(names, sigma, tau_s, settle_s)` describes drifting modes.
+For each mode `x`, the drive `d` obeys `tau_s * dd/dt = -d + white noise`.
+Its memory `tau_s` is the positive time in seconds for its correlation to fall
+to `1/e`. An infinite memory gives a constant drive.
+The mode follows the drive according to `settle_s * dx/dt = d - x`.
+Give a finite positive settling time in seconds for each mode or use `None`
+for all modes to follow at once. `sigma` is the stationary standard deviation
+of each mode in its own units.
+
+Enable x64 first. The constructor requires real 64-bit parameters.
+Scalar gaps, durations and `Path.window` edges also require 64-bit precision.
+Lower precision raises `ValueError`. The evolution of the stated pieces is exact
+up to rounding. Beyond 1e12 memory times the end state loses its noise, though
+the noise of the window mean remains accurate.
 
 ```python
 import jax
@@ -169,7 +202,7 @@ jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import priorities as pr
 
-# One mode with one memory of an hour, and one that also settles in ten minutes.
+# Both drives have an hour of memory. Tip settles in one minute and focus in ten.
 law = pr.Process(("tip", "focus"), [0.3, 0.5], [3600.0, 3600.0], [60.0, 600.0])
 
 # How the means over two exposures vary together: (exposure, mode, exposure, mode).
@@ -185,15 +218,37 @@ history = law.path(jax.random.key(1))
 assert history.window(0.0, 900.0).shape == (2,)
 ```
 
+`law.path(key)` returns a `Path` for repeated visits to one history.
+`law.stationary()` gives the joint Gaussian belief before any data.
+`law.advance(belief, gap_s, duration_s, label)` waits through the gap, replaces
+the state by its end value and appends the window means as `label:state`.
+`step` gives the transition matrix and noise root. `coast` gives the mode means
+and end state from a known start without fresh noise. `kick` adds an independent
+displacement. `spread` gives a root of the expected scatter about the window mean.
+`law.correlation(lag_s)` gives each mode's autocorrelation.
+
 Three more statements cover other drifts:
 
-- **A power spectrum with a knee**, `(1 + (f / knee_hz)**2)**(slope / 2)` for any slope
-  from -4 to -1: `pr.Process.from_knee(names, sigma, knee_hz, slope)`.
+- **A power spectrum with a knee.** `pr.Process.from_knee(names, sigma, knee_hz,
+  slope, pieces=8)` approximates `(1 + (f / knee_hz)**2)**(slope / 2)`.
+  The knee sets a time of `1 / (2 * pi * knee_hz)` seconds. Slopes must be
+  known before tracing and satisfy `-4 <= slope < -1`. Slopes below -2
+  need a separate process from slopes of -2 or above. Slopes -2 and -4
+  are exact. For other slopes the sum of
+  pieces can miss fast changes. At 0.003 times the knee time, eight pieces
+  underestimate the variance of a change by 27 percent for -5/3 and 48 percent
+  for -2.5. For these slopes 32 pieces give errors within 2 percent from that
+  lag on.
 - **Modes that are pushed together** and forget at their own pace:
   `pr.Process.from_covariance(names, covariance, tau_s)`. Two of them with different
   memories are less alike than what pushes them, and `covariance([0.0])` says how much.
-- **A mode of several pieces**, or modes that share a piece: `mix`, a row for each mode
-  and a column for each piece.
+- **A mode of several pieces.** Each piece has its own memory. Each row of
+  `mix` gives relative amplitudes of the pieces in one mode. `law.gain` gives
+  how far each mode moves when a piece increases by one standard deviation.
+  Modes can share a piece. Pieces can also share driving noise through `stir`,
+  with one row per piece and one column per independent noise source.
+  `law.states` names the coordinates of the belief. The modes come first,
+  then the pieces with `mix` (`piece:0` is the first), then any leads `d - x`.
 
 ```python
 import jax
@@ -203,6 +258,7 @@ jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import priorities as pr
 
+# The example assumes power proportional to f**(-11/3) far above the knee.
 turbulence = pr.Process.from_knee(("tip",), 0.3, 1e-3, slope=-11 / 3)
 pushed = pr.Process.from_covariance(
     ("tip", "tilt"), jnp.array([[4.0, 1.5], [1.5, 1.0]]), jnp.array([600.0, 7200.0])
@@ -215,8 +271,18 @@ assert two_paces.states == ("focus", "piece:0", "piece:1")
 
 Light is quadratic in a field, so the light of a drift is made of products of two modes.
 `law.product_covariance(start_s, stop_s)` says how their means over windows go together, also
-for modes that share a piece or a noise. `product_correlation` is the same for two single
-pieces of size one.
+for modes that share a piece or a driving noise.
+
+`pr.correlation(lag_s, tau_s, settle_s)` gives one mode's autocorrelation at a
+nonnegative lag. `pr.forgotten` takes the same arguments and returns one minus
+that correlation. Use positive memories and settling times in seconds, or
+`settle_s=None` for immediate response.
+
+`pr.product_correlation(tau_s, settle_s, start_s, stop_s)` averages the product
+of two correlations over each pair of windows. Give positive memories of shape
+`(..., 2)` and settling times of the same shape in seconds. Here zero means
+immediate response for one piece and `None` means it for both. Give one start
+and stop per window in seconds. A stop before its start is refused.
 
 ## Exposures that share unknowns
 
@@ -224,6 +290,27 @@ pieces of size one.
 visits share, a drift that links frames and a star image that two rolls share are all
 unknowns with a Gaussian prior, and each is integrated out once. A few unknowns that many
 pixels share go in `response` and `belief`. One unknown per pixel goes in `image`.
+
+`image` also accepts `Patterns`. Each column of `loads` weights one pattern
+across exposures. `size` gives its standard deviation per pixel at unit load.
+Use `free` for patterns of unknown amplitude and `limits` for standard deviations
+of light treated as independent across pixels. Either raises `ValueError` with
+a coupling `kernel`. See [Coupled detectors](#coupled-detectors).
+
+A pattern can be a sum of independent `PatternPart` objects. A part's `Grain`
+correlates nearby pixels. A custom `AbstractGrain` supplies `AbstractLinks`
+for a frame. A grain table must have odd dimensions and agree at opposite
+steps. A nonpositive center or appreciable negative spectral power also raises
+`ValueError`. Factoring the links takes about `16 * (pixels * patterns)**2`
+bytes. Exceeding `max_bytes` (20 GiB by default) raises `MemoryLimit`.
+If rounding obscures differences between pixels, scoring stops. Use 64 bits.
+
+Each `status` word combines flags for one pixel. Zero means good and 1 marks
+an unknown pixel. The law gives prediction flags and the data have their own.
+`GridNoise(before, after)` takes independent variances before and after charge
+coupling, in squared data units. For each exposure, `reads` gives the positions
+in `belief.names` of the columns of `response`. Both exposures read gain at
+position zero here.
 
 ```python
 import jax
@@ -258,15 +345,36 @@ weighted = scored.solve(spot[..., None])
 assert weighted.shape == (2, 8, 8, 1) and weighted[0, 2, 2, 0] == 0
 ```
 
-A model that does not predict a recorded pixel is refused: the log density is negative
-infinity, and `scored.status` keeps the reason. To score fewer pixels, mark them unknown
-in the status of the data, once and for every trial. The noise variance must be positive.
+`law.center` averages the prediction over the belief. `law.variance` includes
+uncertainty in the prediction. With an image, `law.covary_image(images)` applies
+its covariance to stacks of shape `(E, ny, nx, n)`. Both covariance calculations
+omit patterns of unknown size. `pr.pixel_root(noise, image, good)` gives a
+whitening operator for noise and patterns at fixed shared coordinates.
+`good` selects the data. Give finite inputs wherever they reach data and zero
+charge variance and pattern size where they do not.
 
-Whether the data fit is a question to their chi square. `chi_square_sd` says how rare one is,
-in standard deviations of a normal number, from what it is expected to be and its variance.
-A 5 then means the same for five data as for 50,000:
+`scored.counts` gives the count per group after removing patterns of unknown size.
+`scored.rescore(law, data, status)` can reuse the factorization for new data
+or means. Only `mean` and `belief.mean` may differ between laws. Coupled pixels
+or a different selection of pixels require a fresh score.
+
+Mark excluded pixels unknown in the data before any trial. A missing prediction
+at a recorded pixel gives log density `-inf` with the model flags in `scored.status`.
+For finite noise variances, a negative component or zero total independent
+variance gives `INVALID_VARIANCE` and `-inf`. If the score is finite but
+`scored.error` exceeds 0.01 or is NaN, the result is `INACCURATE` and `-inf`.
+A nonfinite recorded value takes
+precedence even at a missing prediction. It gives NaN and `hwoutils.status.NONFINITE`.
+
+`chi_square_sd` expresses the rarity of a chi square in approximate normal
+standard deviations. Large positive values indicate a poor fit. A five-sigma
+tail probability gives 4.84 for five data and 4.96 for 30. With five independent
+normal observations and nothing fitted, the mean is five and the variance is
+twice the mean. Here the observed chi square is 37.
 
 ```python
+import priorities as pr
+
 assert round(float(pr.chi_square_sd(37.0, 5.0, 10.0)), 1) == 4.7
 ```
 
@@ -286,15 +394,22 @@ exposure. The response gives the change in a record per unit of each pixel
 coefficient. For example, a fractional gain multiplies the light, and a small
 shift of a pixel center multiplies its spatial derivative. For data summed
 in electrons, a fixed charge per ramp multiplies the number of ramps,
-independent of the duration of a ramp. Use float64.
+independent of the duration of a ramp. Enable x64 before construction.
+`Calibration.given` raises `PrecisionError` below float64.
+
+The mean has shape `(ny, nx, k)` for `k` coefficients per pixel. The second
+argument is a covariance root per pixel. Here its diagonal gives independent
+standard deviations of 2 percent in gain, 0.01 pixel in each shift and
+2 electrons per ramp. The data have shape `(E, ny, nx)` for `E` exposures.
 
 ```python
-import jax.numpy as jnp
-from hwoutils.precision import enable_x64
+import jax
 
+jax.config.update("jax_enable_x64", True)
+
+import jax.numpy as jnp
 import priorities as pr
 
-enable_x64()
 light = jnp.arange(1.0, 25.0).reshape(3, 2, 4)
 dy, dx = jnp.gradient(light, axis=(1, 2))
 ramps = jnp.broadcast_to(jnp.array([1, 2, 3])[:, None, None], light.shape)
@@ -312,16 +427,22 @@ updated, log_target = learned.given(data[2:], response[2:], variance[2:], row_sd
 
 `log_target` is the normalized conditional log density. The two scores add to
 the score of the whole stack. Keep the entire calibration, since its
-`covariance` property gives just the diagonal pixel blocks. To include optical
-modes, supply their `Gaussian` as `belief` and their derivatives as `slopes`
-in the same name order in both calls. The row offsets connect pixels within a
-row, and uncertainty in the modes can connect different rows. The row root
-grows by one column per exposure. Use the same detector grid throughout.
+`covariance` property gives just the diagonal pixel blocks. Pass data flags
+as `status` to `given` to exclude unknown pixels.
+
+For optical modes, supply their `Gaussian` as `belief`. Each column of `slopes`
+gives the change in the prediction per unit of one named quantity. Use shape
+`(E, ny, nx, len(belief.names))` in the same name order in both calls.
+The optional `rows` root in `Calibration` weights independent normal draws
+common to pixels in one row. It grows by one column per exposure. The optional
+`shared` root weights the same draws as `belief` and can link different rows.
+Use the same detector grid throughout.
 
 For a fit that changes a prior width or a shared nonlinear parameter,
 recompute the dependent calls from the original prior inside the fit.
 Keeping the first answer fixed would omit its response to the change.
-The calculation stacks all named slopes and their whitened columns.
+The calculation stacks the slopes and forms columns for the common draws.
+Whitening expresses these columns in units of independent noise.
 For example, 40 exposures of 80 by 80 pixels and 14,000 named slopes
 take 28.672 GB in float64 for the slopes alone. Use this method with
 few common modes or small grids.
@@ -335,6 +456,19 @@ in the middle, and with derivatives.
 `WeightedCounts` is a weighted sum of Poisson counts with read noise, such as a matched
 filter or an aperture. `QuadraticLight` is the light of normal fields: speckles over a
 still light, or a chi square. `IndependentSum` adds them.
+
+These laws inherit from `AbstractSum`. `log_chance_below` gives the log probability
+below a value and `log_prob` gives its log density. Use an even number of
+integration nodes (`nodes >= 2`). The last axis of the weights indexes parts.
+`WeightedCounts` broadcasts weights, nonnegative `mean_e` and `read_e` together.
+Its signed `offset` adds a constant per law in units of the sum.
+
+In `QuadraticLight`, `weights`, `still` and `linear` must have the same shape.
+A weight and its still light cannot have opposite signs. With zero still light,
+the linear term is `abs(linear) * z` for a standard normal draw `z`.
+`QuadraticLight.from_matrix(Q, b, c)` gives the law of `c + b @ z + z @ Q @ z`
+for symmetric `Q` and independent standard normal entries of `z`.
+`IndependentSum.sample` requires each part to have the full batch shape.
 
 ```python
 import jax
@@ -362,18 +496,28 @@ the nodes of the integral do not resolve is NaN, and `nodes=256` asks with more 
 that happens for one or two counts in narrow heaps. The chance is that of the parts that
 are stated. It says nothing about light that nobody has stated.
 
-For a map, give the parameters a first axis for the pixels. `condensed(4)` turns a filter
-over many pixels into five parts with nearly the same law.
+For a map, give the parameters a first axis for the pixels. `condensed(4)` turns
+a filter over many pixels into five parts with the same first nine cumulants.
+Tail probabilities can differ. In two examples with two expected counts, the
+relative differences above six standard deviations were about 20 and 28 percent.
 
 ## Testing a law
 
 `priorities.testing.check_law(law, key)` checks that a law draws what it scores: over
 its draws the scores average zero, and their covariance equals the information.
-`check_scores` does the same for a draw function, a log density and an information
-matrix, and `check_shifts` varies every element of the value on its own, which is what
-finds an unscored coupling between pixels. Given the outcomes of a discrete law, the
-first two sum over them without Monte Carlo error, and test the draws by their counts.
-The docstring of `check_scores` says what the test cannot see.
+By default it varies every floating array. Use `where` to select parameters
+that leave the support fixed. A moving endpoint can give a nonzero mean score.
+
+`check_scores` takes a draw function, a log density and a parameter vector.
+The information defaults to the mean negative Hessian of the log density.
+Supply `information` when second derivatives are wrong, as in the singular
+Gaussian cases above. Both checks raise `ValueError` without parameters.
+Given all outcomes of a discrete law, both sum over them without Monte Carlo
+error and test the draws by their counts. See `check_scores` for limitations.
+
+`check_shifts` varies each element of the value to find missing couplings.
+It needs a smooth density that falls to zero at the ends. Use small arrays
+because each draw needs a square matrix with one row per element.
 
 ## Conventions
 
@@ -393,11 +537,17 @@ The docstring of `check_scores` says what the test cannot see.
   methods return NaN: a sampler that proposes an invalid parameter rejects
   it.
 - **Truncation.** Which sides are cut is static: `None` leaves a side open.
-  The mass of the cut is computed from the base distribution's `cdf`, so a cut
-  far in a tail loses relative precision.
-- **Beta shapes.** The Beta density is differentiable in its shapes. Its
-  distribution function and quantile are not, and differentiating them in
-  `a` or `b` raises instead of returning a wrong number.
+  The probability between cuts must exceed `sqrt(eps)` times the probability
+  below the lower cut. For a normal law with only a lower cut, the limit is
+  about 5.5 standard deviations above the mean in float64 and 3.4 in float32.
+  Beyond it, construction raises `ValueError`. With traced cuts, `support()`
+  returns NaN bounds and `log_prob` gives `-inf` for finite values.
+  Reflect the normal law and the cut to work in the lower tail.
+- **Beta shapes.** The Beta log density is differentiable in its shapes.
+  Differentiating `cdf` or `icdf` in `concentration1` or `concentration0`
+  raises `ValueError`. A finite cut uses the CDF even in `log_prob`. Keep
+  the shapes of a cut Beta out of the differentiated part of a pytree.
+  You can still differentiate the log density in the value.
 - **Mixture.** A scalar mixture has a distribution function (`cdf`) but
   no quantile: `has_icdf` is false and `icdf` raises.
 
@@ -427,6 +577,10 @@ anything:
 | `event_dim` | 0 for a distribution of single numbers, 1 for one of vectors |
 | `bounds` | which sides of the support end: `"real"` (none), `"lower"`, `"upper"` or `"interval"` (both) |
 | `has_icdf` | whether `cdf` and `icdf` exist and undo each other |
+
+Use `hwoutils.leaves.as_float_leaf` as the field converter to store each
+parameter as a strong floating array. Python numbers take the active precision.
+This gives JAX array leaves to trace and gives the distribution a draw dtype.
 
 Here is a density that falls in a straight line from zero to `high`. Its CDF is
 `1 - (1 - x)**2` with `x = value / high`.
@@ -477,25 +631,32 @@ class Falling(pr.AbstractDistribution):
 check_distribution(Falling(0.75), jax.random.key(0))
 ```
 
-`check_distribution(distribution, key)` raises unless the draws, the inverse CDF and the support
-agree with the density. It restates no formula, so it applies unchanged to a new subclass. It needs
-no reference code; pin the absolute scale of `log_prob` against one separately. An instance goes
-wherever a prior is asked for, such as the eccentricity of `skyscapes.population.OrbitLaw`.
+`check_distribution(distribution, key)` takes one unbatched distribution.
+Its default tolerances assume float64. It checks the support and the round trip
+through real coordinates. It checks the density scale against the CDF derivative
+for scalars or the Jacobian determinant for vectors with an inverse CDF.
+Without a scalar CDF it integrates the density numerically. For vectors without
+an inverse CDF only the first two checks apply. Verify their density scale
+against a separate reference.
+
+In `priorities.testing`, `ks_distance` measures how closely `cdf(draws)` follows
+a uniform distribution. `icdf_round_trip` measures the scaled error
+of `cdf(icdf(u))` in both tails.
 
 ## Scope
 
 The package stays small on purpose. It holds distributions with the three functions
 above, Gaussian beliefs and likelihoods, values that drift, the chance of a sum, and the
 law of a set of exposures. Samplers, inference, parameter trees, bijector objects and
-domain-specific priors belong to the packages that use it. A test holds the
-distributions to a line budget and the package to `jax`, `equinox` and `hwoutils` as the
-only runtime dependencies.
+domain-specific priors belong to the packages that use it.
 
 ## Installation
 
 ```bash
 pip install priorities
 ```
+
+## Coupled detectors
 
 A real detector links its pixels. Part of the charge of a pixel is read in its neighbors,
 which is the `kernel` of `GridNoise`. Whole rows and columns share an offset in every
@@ -554,8 +715,10 @@ assert scored.error < 1e-6
 - **`solve`, the belief and derivatives have their own error,** which `scored.error` does
   not state: about `20 * k**4` of their size for a share `k` in each neighbor.
 - **An offset about which nothing is known** gets a width of 30 times the noise of a pixel.
-  With a kernel, one that is hundreds of times wider makes the score a small difference of
-  large numbers, and it is refused.
+  With a kernel, a wide offset makes the misfit a small difference of large numbers.
+  For 110 rows and a shared image, refusal can start at widths of 100 times the
+  pixel noise at 2 percent coupling or about 1,000 times at half a percent.
 - **Offsets cost memory.** All offsets of the exposures that share an image go into one
-  matrix, `E * I * (ny + nx + 1)` numbers a side for `I` integrations. Parts of rows add
+  matrix, `E * I * (ny + nx + 1)` numbers a side for `E` exposures of `I` integrations
+  each. Add `E * I` to each side for `level`. Parts of rows add
   `E * I * ny * ceil(nx / part_columns)` to a side.

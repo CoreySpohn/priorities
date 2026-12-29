@@ -2,8 +2,9 @@
 
 ``check_distribution`` ties ``sample``, ``cdf`` and ``icdf`` to ``log_prob``
 without restating any formula, so it applies unchanged to a new subclass of
-``AbstractDistribution``. The absolute scale of ``log_prob`` is covered only where the
-distribution has a ``cdf``: elsewhere pin it against an independent reference.
+``AbstractDistribution``. It checks the absolute scale of ``log_prob`` for scalar
+distributions and for vectors with an inverse CDF. For other vectors check the
+scale against an independent reference.
 
 ``check_law`` and ``check_scores`` test any law, a noise law included, through the
 derivatives of its log density: averaged over what the law draws, the scores are zero
@@ -120,13 +121,13 @@ def check_distribution(
     - a scalar distribution is exactly ``-inf`` with zero gradient outside its support
       and NaN at NaN;
     - a scalar distribution without a distribution function integrates to one over
-      the unconstrained axis (trapezoid rule on ``[-40, 40]``);
-    - otherwise ``cdf`` is 0 and 1 at the support ends and its derivative
+      the unconstrained axis (uniform sum on ``[-40, 40]`` times the grid spacing);
+    - for a scalar with a CDF, ``cdf`` is 0 and 1 at the ends and its derivative
       is ``exp(log_prob)`` at 33 quantiles of the draws;
-    - with an inverse CDF, ``cdf(icdf(u))`` returns ``u`` to ``unit_rtol``
+    - for a scalar with an inverse CDF, ``cdf(icdf(u))`` returns ``u`` to ``unit_rtol``
       relative to ``min(u, 1 - u)`` (see ``icdf_round_trip``);
     - for an event with an inverse, the volume of the map ``cdf`` is ``exp(log_prob)``
-      at 33 draws, and ``icdf`` brings them back;
+      at 33 draws, and ``cdf(icdf(u))`` returns their unit coordinates;
     - the draws follow ``cdf``: the Kolmogorov-Smirnov distance stays
       below ``2.69 / sqrt(n_draws)``, a false-rejection rate of 1e-6 per
       coordinate and per pair of neighbors (see ``ks_distance``).

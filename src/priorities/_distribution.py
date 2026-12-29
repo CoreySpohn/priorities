@@ -81,8 +81,8 @@ class AbstractDistribution(AbstractLaw):
             sample_shape: Shape of the sample axes preceding the batch and event axes.
 
         Returns:
-            Draws in the promoted dtype of the parameters, with NaN for parameters
-            outside their domain.
+            Draws in the narrowest floating dtype among the parameters, with NaN
+            for parameters outside their domain.
         """
 
     @abstractmethod

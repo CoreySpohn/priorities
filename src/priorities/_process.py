@@ -160,8 +160,9 @@ class Process(eqx.Module):
     Ask a process for draws at some times (:meth:`sample`), for one history that can be
     read anywhere (:meth:`path`), for the covariance of its values and window means
     (:meth:`covariance`) or of the products of two modes, which light is made of
-    (:meth:`product_covariance`), or carry a belief with it (:meth:`advance`). All of
-    them are exact, at any step.
+    (:meth:`product_covariance`), or carry a belief with it (:meth:`advance`).
+    The evolution is exact for the specified pieces up to rounding.
+    :meth:`from_knee` approximates the spectrum except at slopes -2 and -4.
 
     Use 64-bit values throughout. Infinite memory gives a constant. A time may be 1e12
     times as long as a memory. Beyond that the noise of the state at its end is lost,
@@ -230,11 +231,11 @@ class Process(eqx.Module):
     ) -> "Process":
         """Make modes whose power spectrum is flat up to a knee and then falls.
 
-        The spectrum is ``(1 + (f / knee_hz)**2)**(slope / 2)``. With a slope of -2 a
-        mode forgets with the one memory ``1 / (2 * pi * knee_hz)``, and with -4 it
-        also settles in that time. Any slope between is a sum of such pieces with
-        positive shares, an integral over their times that a rule of Gauss and Jacobi
-        takes. With eight pieces and a slope of -5/3 or steeper, the variance of a mean
+        The target spectrum is proportional to ``(1 + (f / knee_hz)**2)**(slope / 2)``.
+        At slope -2 a mode has one memory ``1 / (2 * pi * knee_hz)``. At -4 it
+        also settles in that time. For other slopes a Gauss-Jacobi rule approximates
+        an integral over the times of the pieces with positive shares.
+        With eight pieces and a slope of -5/3 or steeper, the variance of a mean
         is right to 6e-5 over 0.1 memories, and to 6e-7 over one or more. The
         correlation errs by at most 6e-3 for a slope of -5/3 and 3e-6 for -11/3. Flatter
         spectra have more power at high frequencies and need more pieces: with a slope
@@ -793,8 +794,8 @@ class Process(eqx.Module):
     def sample(self, key: Array, times_s: Array) -> Array:
         """Draw one stationary history of the modes at some times.
 
-        The step from one time to the next is exact for any gap, and the first value is
-        that of a drift that began long ago. Other times with the same key are another
+        The first value is that of a drift that began long ago. Each step evolves
+        the specified pieces directly. Other times with the same key are another
         history. To read one history at many places, or over windows, use :meth:`path`.
 
         Args:

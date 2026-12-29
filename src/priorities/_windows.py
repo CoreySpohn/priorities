@@ -209,7 +209,8 @@ def correlation(lag_s: Array, tau_s: Array, settle_s: Array | None = None) -> Ar
     Args:
         lag_s: Times between two instants, zero or more, in seconds.
         tau_s: Memory in seconds, infinite for a constant.
-        settle_s: Settling time in seconds, or None for a value that follows at once.
+        settle_s: Positive settling time in seconds, or None for a value that
+            follows at once. Only ``product_correlation`` accepts zero here.
 
     Returns:
         Correlations, shape ``(*tau_s.shape, *lag_s.shape)``.
@@ -223,7 +224,8 @@ def forgotten(lag_s: Array, tau_s: Array, settle_s: Array | None = None) -> Arra
 
     It is the chance that the wait of the memory and then that of settling, each
     exponential, are both over. The arguments and the shape are those of
-    :func:`correlation`.
+    :func:`correlation`. Give a positive settling time in seconds or None for
+    immediate response. Zero is refused here but accepted by ``product_correlation``.
     """
     a, b = _in_memories(lag_s, tau_s, settle_s)
     return -jnp.expm1(-b) if a is None else a * b * fade(a, b)

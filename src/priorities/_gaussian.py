@@ -228,6 +228,10 @@ class Gaussian(AbstractLaw):
         other are measured by length along the support, as with a pseudo-determinant.
         A known coordinate must match exactly, and tied ones to rounding.
 
+        Second derivatives with respect to the root are wrong when its rows
+        and its columns are both linearly dependent. A square root with a
+        known coordinate is one example. There is no warning.
+
         Args:
             value: Values of shape ``(n,)``.
 
