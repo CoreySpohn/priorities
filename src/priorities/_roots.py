@@ -84,7 +84,9 @@ def pixel_root(noise, image, good, *, layout="augmented"):
     rows of the input to work on a strip. Whitening gives dimensionless values,
     its transpose maps them to inverse data units. inverse_blocks(rows=...)
     gives (ny, nx, E, E) diagonal blocks of the precision in inverse squared
-    units. Missing entries contribute zero throughout.
+    units. Missing entries contribute zero throughout. First derivatives in the
+    noise and the patterns are exact. Second ones are not finite where exposures have
+    equal row offsets.
     """
     if layout == "pixels":
         return _spatial_root(noise, image, jnp.asarray(good))
