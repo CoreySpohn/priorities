@@ -33,7 +33,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from equinox import AbstractVar
+from hwoutils import linalg
 from hwoutils.constants import log_sqrt_2pi
+from hwoutils.leaves import refuse_if
 from jax import Array
 from jax.lax import stop_gradient
 from jax.scipy.linalg import cho_solve, solve_triangular
@@ -58,19 +60,174 @@ _ONE_LINE = 1e-12  # tol: algorithm, a table whose columns are one line but for 
 _SILENT = 1e-6  # tol: statistical, it moves a log density by less
 
 
-def pixel_root(noise, image, good):
-    """Return the root for the noise and the unknown patterns.
+def pixel_root(noise, image, good, *, layout="augmented"):
+    """Return a whitening operator at fixed shared coordinates.
 
     Args:
-        noise: The ``GridNoise``, finite wherever it reaches a good pixel, and zero
-            before the coupling where it does not.
-        image: The ``Patterns``, or None. The same holds for their size.
-        good: Which pixels are data, ``(E, ny, nx)``.
+        noise: GridNoise in recorded units, finite wherever it reaches a
+            good pixel, and zero before coupling where it does not.
+        image: Patterns in the same units, or None.
+        good: Boolean mask of recorded pixels, shape (E, ny, nx).
+        layout: "augmented" allows additional coordinates for fitted offsets.
+            "pixels" keeps the image for independent pixel blocks with optional
+            row offsets. It requires finite patterns without grain or free
+            columns, no coupling and no other offsets.
+
+    In the pixel layout, whiten first by the inverse lower Cholesky factor
+    of each pixel's exposure covariance, in exposure order. Then apply the
+    symmetric inverse square root of I + Z Z.T in each row, where Z contains
+    the whitened row offsets. A ring's squared norm depends on the choice
+    of root. The total over the image does not.
+
+    In this layout, whiten and whiten_transposed take and return (E, ny, nx)
+    with an optional trailing column axis. Pass rows=slice(...) and just those
+    rows of the input to work on a strip. Whitening gives dimensionless values,
+    its transpose maps them to inverse data units. inverse_blocks(rows=...)
+    gives (ny, nx, E, E) diagonal blocks of the precision in inverse squared
+    units. Missing entries contribute zero throughout.
     """
+    if layout == "pixels":
+        return _spatial_root(noise, image, jnp.asarray(good))
+    if layout != "augmented":
+        raise ValueError("layout must be 'augmented' or 'pixels'")
     alone = image is None or not image.linked
     if noise.kernel is None and noise.offsets is None and alone:
         return _PixelRoot(noise, image, good)
     return _linked_root(noise, image, good)
+
+
+def _row_spectrum(gram):
+    values, vectors = linalg.eigh(gram)
+    t = jnp.sqrt(1 + jnp.maximum(values, 0))
+    h = (vectors / (t * (1 + t))[:, None]) @ vectors.mT
+    mid = (vectors / t[:, None] ** 2) @ vectors.mT
+    return (h, mid, jnp.log(t).sum()), t, vectors
+
+
+@jax.custom_jvp
+def _row_factors(gram):
+    return _row_spectrum(gram)[0]
+
+
+@_row_factors.defjvp
+def _row_change(primals, tangents):
+    # The divided difference of 1/(t*(1+t)) in the eigenvalues of Z.T Z
+    # stays finite even when two rows have exactly the same noise.
+    (gram,), (change,) = primals, tangents
+    factors, t, vectors = _row_spectrum(gram)
+    _, mid, _ = factors
+    a, b = t[:, :, None], t[:, None, :]
+    slope = -(1 + a + b) / ((a + b) * a * b * (1 + a) * (1 + b))
+    dh = vectors @ (slope * (vectors.mT @ change @ vectors)) @ vectors.mT
+    return factors, (dh, -mid @ change @ mid, jnp.sum(mid * change) / 2)
+
+
+def _spatial_root(noise, image, good):
+    shape = good.shape
+    if good.dtype != jnp.bool_ or len(shape) != 3 or not all(shape):
+        raise ValueError("good must be a nonempty boolean (E, ny, nx) mask")
+    if noise.kernel is not None or any(
+        x.shape != shape for x in (noise.before, noise.after)
+    ):
+        raise ValueError("pixel layout needs uncoupled variances matching good")
+    if image is not None and (
+        image.linked or image.free is not None or image.size.shape != shape
+    ):
+        raise ValueError("need finite independent pixel patterns matching good")
+    v = jnp.where(good, noise.before + noise.after, 1.0)
+    invalid = (noise.before < 0) | (noise.after < 0) | (v <= 0) | ~jnp.isfinite(v)
+    v = refuse_if(good & invalid, v, "need positive finite pixel variance")
+    row = jnp.zeros(shape[0], v.dtype)
+    if (o := noise.offsets) is not None:
+        if (
+            o.weights is not None
+            or o.level is not None
+            or o.part is not None
+            or any(x.shape != shape[:1] for x in (o.row, o.column, o.alternating))
+        ):
+            raise ValueError("need only one row offset scale per exposure")
+        row = refuse_if(
+            (o.column != 0) | (o.alternating != 0) | (o.row < 0) | ~jnp.isfinite(o.row),
+            o.row,
+            "only finite nonnegative row offsets are supported",
+        )
+    columns = None
+    if image is not None:
+        _, loads, limits = image.columns()
+        columns = jnp.where(good[..., None], jnp.stack(loads + limits, -1), 0)
+        columns = refuse_if(~jnp.isfinite(columns), columns, "need finite patterns")
+    return _factor_pixels(v, columns, row, good)
+
+
+@eqx.filter_jit
+def _factor_pixels(variance, columns, row, good):
+    eye = jnp.eye(len(row), dtype=variance.dtype)
+    block = jnp.moveaxis(variance, 0, -1)[..., None] * eye
+    if columns is not None:
+        light = jnp.moveaxis(columns, 0, 2)
+        block += light @ light.mT
+    lower = jnp.linalg.cholesky(block)
+    q = solve_triangular(lower, jnp.broadcast_to(eye, block.shape), lower=True)
+    q *= jnp.moveaxis(good, 0, -1)[..., None, :]
+    z = q * row
+    h, mid, volume = _row_factors((z.mT @ z).sum(1))
+    volume += jnp.log(jnp.diagonal(lower, axis1=-2, axis2=-1)).sum()
+    count = jnp.sum(good)
+    return _SpatialRoot(
+        good,
+        q,
+        z,
+        h,
+        mid,
+        -volume - count * log_sqrt_2pi,
+        count,
+        jnp.zeros_like(volume),
+    )
+
+
+class _SpatialRoot(eqx.Module):
+    good: Array
+    q: Array
+    z: Array
+    h: Array
+    mid: Array
+    constant: Array
+    count: Array
+    error: Array
+
+    def _apply(self, x, rows, transpose):
+        if not isinstance(rows, slice):
+            raise ValueError("rows must be a slice")
+        good = self.good[:, rows]
+        if x.ndim not in (3, 4) or x.shape[:3] != good.shape:
+            raise ValueError("expected (E, ny, nx[, n]) for the selected rows")
+        data = x if x.ndim == 4 else x[..., None]
+        data = jnp.moveaxis(jnp.where(good[..., None], data, 0), 0, 2)
+        q, z = self.q[rows], self.z[rows]
+        if not transpose:
+            data = q @ data
+        along = jnp.einsum("yxij,yxin->yjn", z, data)
+        data -= z @ (self.h[rows] @ along)[:, None]
+        if transpose:
+            data = q.mT @ data
+        result = jnp.moveaxis(data, 2, 0)
+        return result if x.ndim == 4 else result[..., 0]
+
+    def whiten(self, x, *, rows=slice(None)):
+        return self._apply(x, rows, False)
+
+    def whiten_transposed(self, y, *, rows=slice(None)):
+        return self._apply(y, rows, True)
+
+    def solve(self, x, *, rows=slice(None)):
+        return self.whiten_transposed(self.whiten(x, rows=rows), rows=rows)
+
+    def inverse_blocks(self, *, rows=slice(None)):
+        if not isinstance(rows, slice):
+            raise ValueError("rows must be a slice")
+        q = self.q[rows]
+        b = q.mT @ self.z[rows]
+        return q.mT @ q - b @ self.mid[rows, None] @ b.mT
 
 
 # Compiled here, so that a call outside of any other compiled function compiles once.

@@ -353,6 +353,13 @@ whitening operator for noise and patterns at fixed shared coordinates.
 `good` selects the data. Give finite inputs wherever they reach data and zero
 charge variance and pattern size where they do not.
 
+For a spatial score with row offsets, use
+`root = pr.pixel_root(noise, image, good, layout="pixels")`. The array
+`root.whiten(data - model)` keeps the exposure, row and column axes. Square
+it before summing over a region. Use the same root and exposure order when
+comparing regions. Only the total is independent of the whitening convention.
+The diagonal pixel blocks of the precision are `root.inverse_blocks()`.
+
 `scored.counts` gives the count per group after removing patterns of unknown size.
 `scored.rescore(law, data, status)` can reuse the factorization for new data
 or means. Only `mean` and `belief.mean` may differ between laws. Coupled pixels
@@ -400,7 +407,9 @@ independent of the duration of a ramp. Enable x64 before construction.
 The mean has shape `(ny, nx, k)` for `k` coefficients per pixel. The second
 argument is a covariance root per pixel. Here its diagonal gives independent
 standard deviations of 2 percent in gain, 0.01 pixel in each shift and
-2 electrons per ramp. The data have shape `(E, ny, nx)` for `E` exposures.
+2 electrons per ramp. Two more columns allow a separate fractional gain
+per visit. The first two exposures see one star and the third sees another.
+A single optical coefficient changes both images.
 
 ```python
 import jax
@@ -413,16 +422,33 @@ import priorities as pr
 light = jnp.arange(1.0, 25.0).reshape(3, 2, 4)
 dy, dx = jnp.gradient(light, axis=(1, 2))
 ramps = jnp.broadcast_to(jnp.array([1, 2, 3])[:, None, None], light.shape)
-response = jnp.stack((light, dx, dy, ramps), axis=-1)
+first = light.at[2].set(0)
+second = light.at[:2].set(0)
+response = jnp.stack((light, dx, dy, ramps, first, second), axis=-1)
+widths = jnp.array([0.02, 0.01, 0.01, 2.0, 0.03, 0.04])
 prior = pr.Calibration(
-    jnp.zeros((2, 4, 4)),
-    jnp.broadcast_to(jnp.diag(jnp.array([0.02, 0.01, 0.01, 2.0])), (2, 4, 4, 4)),
+    jnp.zeros((2, 4, 6)),
+    jnp.broadcast_to(jnp.diag(widths), (2, 4, 6, 6)),
+    pr.Gaussian(("focus",), [0.0], [[1.0]]),
 )
 data = 0.01 * light  # Observed minus nominal, in electrons
 variance = light + 1.0
 row_sd = jnp.ones(3)
-learned, log_refs = prior.given(data[:2], response[:2], variance[:2], row_sd[:2])
-updated, log_target = learned.given(data[2:], response[2:], variance[2:], row_sd[2:])
+slopes = (dx - dy)[..., None]
+
+
+def update(start, exposures):
+    y, h, v, sd, s = (a[exposures] for a in (data, response, variance, row_sd, slopes))
+    return start.given(y, h, v, sd, slopes=s)
+
+
+learned, log_refs = update(prior, slice(2))
+updated, log_target = update(learned, slice(2, None))
+joint, log_all = update(prior, slice(None))
+assert jnp.allclose(log_refs + log_target, log_all)
+assert jnp.allclose(updated.mean, joint.mean)
+assert jnp.allclose(updated.covariance, joint.covariance)
+assert jnp.any(learned.rows) and jnp.any(learned.shared)
 ```
 
 `log_target` is the normalized conditional log density. The two scores add to

@@ -272,3 +272,37 @@ def test_requires_double_precision():
     y = jnp.ones((1, 1, 1))
     with pytest.raises(PrecisionError):
         pr.Calibration(y, y[..., None]).given(y, y[..., None], y, jnp.ones(1))
+
+
+@wide
+def test_pixel_coordinates():
+    """Fails if shared offsets consume pixels or masks leak into the inverse."""
+    x = jnp.ones((1, 1, 2))
+    zero = jnp.zeros(1)
+    offsets = pr.ReadOffsets(jnp.array([2.0]), zero, zero)
+    noise = pr.GridNoise(x, 0 * x, offsets=offsets)
+    root = pr.pixel_root(noise, None, x > 0, layout="pixels")
+    close(root.whiten(x), x / 3)
+    close(root.whiten_transposed(root.whiten(x)), x / 9)
+    close(root.inverse_blocks(), jnp.full((1, 2, 1, 1), 5 / 9))
+    with pytest.raises(ValueError, match="row offsets"):
+        bad = pr.ReadOffsets(zero, jnp.ones(1), zero)
+        pr.pixel_root(pr.GridNoise(x, x, offsets=bad), None, x > 0, layout="pixels")
+
+
+@wide
+def test_pixel_strip(observations):
+    """Fails if the transpose reverses the row and pixel factors incorrectly."""
+    _, (y, h, var, row, _, words) = observations
+    good = ~is_unknown(words)
+    offsets = pr.ReadOffsets(row, 0 * row, 0 * row)
+    noise = pr.GridNoise(var, jnp.zeros_like(var), offsets=offsets)
+    image = pr.Patterns(h[..., 0], limits=jnp.moveaxis(h[..., 1:], -1, 1))
+    root = pr.pixel_root(noise, image, good, layout="pixels")
+    old = pr.pixel_root(noise, image, good)
+    close(root.constant, old.constant)
+    r = slice(1, 2)
+    close(root.solve(h[:, r], rows=r), old.solve(h)[:, r])
+    eye = jnp.eye(y.size).reshape(*y.shape, -1)
+    dense = old.solve(eye).reshape(*y.shape, *y.shape)
+    close(root.inverse_blocks(), jnp.einsum("eyxfyx->yxef", dense))
