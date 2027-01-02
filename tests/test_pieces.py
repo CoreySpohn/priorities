@@ -265,6 +265,31 @@ def test_products_of_modes_that_share_pieces(settle_s, stir):
     assert abs(found[0, 0, 0, 2]) > 0.01 * size[0] * size[2]
 
 
+@pytest.mark.parametrize("settle_s", (None, SLOWLY))
+def test_products_of_sums_of_modes(settle_s):
+    """Fails if a window takes the sums of another one, or parts of a reading cross.
+
+    What is seen is ``q = sum_c (a_c x)(a_c x)'``, which is linear in the products of
+    the modes. So its covariance is theirs between two such maps, written out here. One
+    mode never forgets, and the last window sees nothing.
+    """
+    tau_s = (*TAU[:2], np.inf)
+    law = Process(("a", "b", "c"), SIGMA, tau_s, settle_s, stir=STIR)
+    readings = np.random.default_rng(0).normal(size=(len(EDGES), 2, 2, 3))
+    readings[-1] = 0.0
+    i, j = np.triu_indices(3)
+    fold = np.einsum("ecmi,ecnj->emnij", readings, readings)
+    fold = fold[:, *np.triu_indices(2)]
+    fold = fold[..., i, j] + np.where(i == j, 0.0, fold[..., j, i])
+    modes = law.product_covariance(*EDGES.T)
+    wanted = np.einsum("epk,ekfl,fql->epfq", fold, modes, fold)
+    found = law.product_covariance(*EDGES.T, readings)
+    assert_allclose(found, wanted, rtol=0, atol=1e-13 * abs(wanted).max())
+    assert_array_equal(found[-1], 0.0)
+    with pytest.raises(ValueError, match="readings need the shape"):
+        law.product_covariance(*EDGES.T, readings[:, 0])
+
+
 @pytest.mark.parametrize("settle_s", (None, (20.0, 300.0)))
 def test_products_of_modes_that_share_nothing(settle_s):
     """Fails if two pairs of modes go together that have nothing in common, or a pair

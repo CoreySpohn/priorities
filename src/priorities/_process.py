@@ -444,7 +444,12 @@ class Process(eqx.Module):
         )  # fmt: skip
         return half + jnp.transpose(half, (2, 3, 0, 1))
 
-    def product_covariance(self, start_s: Array, stop_s: Array | None = None) -> Array:
+    def product_covariance(
+        self,
+        start_s: Array,
+        stop_s: Array | None = None,
+        readings: Array | None = None,
+    ) -> Array:
         """Return the covariance of the products of two modes, averaged over windows.
 
         Light is quadratic in a wavefront, so this says how the light of a drift in one
@@ -457,33 +462,64 @@ class Process(eqx.Module):
         piece or a noise, and not otherwise. The products are no normal numbers, and
         their large values are more common than those of one.
 
+        **What sees sums of modes**, other ones in each window, gives them as
+        ``readings``. The products are then those of its ``Z`` sums, and those of the
+        modes are never formed. A reading that changes within a window, whatever the
+        modes do, has more than one part: ``readings[e, 0]`` is its
+        mean and the others are a root of its scatter in time. A product is the sum over
+        the parts ``c`` of the mean of ``(readings[e, c] @ x)_i * (readings[e, c] @
+        x)_j``.
+
         Args:
             start_s: Start of each window in seconds, shape ``(E,)``.
             stop_s: End of each, at its start or later, or None for instants.
+            readings: What is seen of the modes in each window, ``(E, C, Z, M)``, or
+                None for the modes themselves.
 
         Returns:
-            Shape ``(E, P, E, P)`` for the ``P = M * (M + 1) / 2`` pairs in the order of
-            ``numpy.triu_indices(M)``: the first mode with itself, with the second, and
-            so on. The mean of a product is an entry of ``covariance([0.0])``.
+            Shape ``(E, P, E, P)`` for the ``P = Z * (Z + 1) / 2`` pairs in the order of
+            ``numpy.triu_indices(Z)``: the first sum with itself, with the second, and
+            so on. Without ``readings`` ``Z`` is ``M``, and the mean of a product is an
+            entry of ``covariance([0.0])``.
         """
         edges, rates = _edges(start_s, stop_s), self._rates()
-        # How a mode goes with another one later, by the piece that is read later.
-        with_later = jnp.einsum(
-            "pkl,ik,ml->piml", self._related(), self.gain, self.gain, optimize="optimal"
-        )
+        count = len(edges[0])
+        if readings is None:
+            gain = jnp.broadcast_to(self.gain, (count, 1, *self.gain.shape))
+        else:
+            shape = jnp.shape(readings)
+            if len(shape) != 4 or (shape[0], shape[3]) != (count, len(self.names)):
+                raise ValueError(
+                    f"readings need the shape (windows, parts, sums, modes) with "
+                    f"{count} windows and {len(self.names)} modes, got {shape}"
+                )
+            gain = readings @ self.gain
+        # How a sum goes with each piece later.
+        ahead = jnp.einsum("pkl,acik->apcil", self._related(), gain)
 
         def beside(first):
             """Sum over the pieces that one piece is multiplied with."""
             later = product_chains(first[:, None], rates, *edges)
-            return jnp.einsum("qjnl,pqlab->pjnab", with_later, later)
+            return jnp.einsum(
+                "aqcjl,bdnl,pqlab->abpcdjn", ahead, gain, later, optimize="optimal"
+            )
 
-        # One piece at a time, because the pairs of all of them would fill the memory.
-        half = jnp.einsum(
-            "pimk,kpjnab->ijmnab", with_later, jax.lax.map(beside, rates.T)
-        )
-        i, j = jnp.triu_indices(len(self.names))
-        half = half[i, j]
-        half = jnp.transpose(half[:, i, j] + half[:, j, i], (2, 0, 3, 1))
+        i, j = jnp.triu_indices(gain.shape[2])
+        others = jax.lax.map(beside, rates.T)
+
+        def between(windows):
+            """Return the part in which the second window is the later one."""
+            a, b = windows
+            half = jnp.einsum(
+                "pcik,dmk,kpcdjn->ijmn",
+                ahead[a], gain[b], others[:, a, b], optimize="optimal",
+            )[i, j]  # fmt: skip
+            return half[:, i, j] + half[:, j, i]
+
+        # One pair of windows at a time: all pairs of sums twice would fill the memory.
+        each = jnp.arange(count)
+        half = jax.lax.map(between, (jnp.repeat(each, count), jnp.tile(each, count)))
+        half = half.reshape(count, count, len(i), len(i)).transpose(0, 2, 1, 3)
         return half + jnp.transpose(half, (2, 3, 0, 1))
 
     def stationary(self) -> Gaussian:

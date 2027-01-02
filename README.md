@@ -271,7 +271,8 @@ assert two_paces.states == ("focus", "piece:0", "piece:1")
 
 Light is quadratic in a field, so the light of a drift is made of products of two modes.
 `law.product_covariance(start_s, stop_s)` says how their means over windows go together, also
-for modes that share a piece or a driving noise.
+for modes that share a piece or a driving noise. What sees sums of the modes, other ones in
+each window, passes them as `readings`, and gets the products of its own sums.
 
 `pr.correlation(lag_s, tau_s, settle_s)` gives one mode's autocorrelation at a
 nonnegative lag. `pr.forgotten` takes the same arguments and returns one minus
